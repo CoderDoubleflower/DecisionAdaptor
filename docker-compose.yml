@@ -1,12 +1,6 @@
 services:
   decisions-adapter:
-    image: ${ADAPTER_IMAGE:-decisionadaptor:local}
-    build:
-      context: .
-      args:
-        VERSION: ${ADAPTER_VERSION:-0.1.0-dev}
-        COMMIT: ${ADAPTER_COMMIT:-unknown}
-        BUILD_TIME: ${ADAPTER_BUILD_TIME:-unknown}
+    image: ${ADAPTER_IMAGE:-ghcr.io/coderdoubleflower/decisionadaptor:0.1.0}
     container_name: decisions-adapter
     restart: unless-stopped
     env_file:

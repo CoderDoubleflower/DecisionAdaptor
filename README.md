@@ -13,23 +13,32 @@
 - 支持 `linux/amd64`、`linux/arm64` 的 Docker 构建和发布工作流。
 - 运行镜像采用 `scratch`、静态二进制及 CA 证书，以非 root 用户运行。
 - 默认只加入现有 Sub2API 的 Docker 网络，不映射宿主机端口。
-- 当前源码可直接本地构建；只有成功运行版本标签发布工作流后，对应 GHCR 镜像和 Release 才存在。
+- 默认部署使用固定版本的 GHCR 镜像；服务器只需 `docker-compose.yml` 和 `.env` 两个文件，无需源码或 Go 编译器。镜像和下载文件对应同一个 Release。
 - 自动化测试使用模拟上游，不需要真实 OpenAI API Key。真实 OpenAI 账号权限、额度、网络和生产误判率仍需部署后联调。
 
 **故障语义：**适配器会将上游失败、拒绝和无效结果作为错误返回，不会伪造低风险结果。核验版本的 Sub2API 在内容审计 API 失败后会放行当前请求，包含同步 `pre_block` 模式。因此，适配器返回错误并不构成“审计故障时阻断”的保证。[源码与测试依据](docs/protocol-verification.md#sub2api-审计失败的行为)
 
-## 一、部署
+## 一、使用镜像部署
 
 ### 1. 准备
 
 需要 Linux Docker 主机及 Docker Compose v2；已有支持 TypeSafe 内容审计的 Sub2API。适配器不需要 GPU、Caddy、Nginx 或对 Sub2API 主程序的修改。
 
+首次部署时，在服务器上准备一个目录，下载 `v0.1.0` 的两个配置文件：
+
 ```bash
-git clone https://github.com/CoderDoubleflower/DecisionAdaptor.git
-cd DecisionAdaptor
-cp .env.example .env
+mkdir -p decisions-adapter
+cd decisions-adapter
+curl --fail --location --output docker-compose.yml \
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.1.0/docker-compose.yml
+if [ ! -e .env ]; then
+  curl --fail --location --output .env \
+    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.1.0/env.example
+fi
 chmod 600 .env
 ```
+
+环境变量模板下载后直接命名为 `.env`；上面的命令会保留已有 `.env`。也可以从 [v0.1.0 Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/tag/v0.1.0) 手动下载 `docker-compose.yml` 和 `env.example`，将后者改名为 `.env`。
 
 确认现有 Sub2API 所在网络。以下容器名按实际情况调整：
 
@@ -47,7 +56,7 @@ docker inspect "$SUB2API_CONTAINER" --format '{{json .NetworkSettings.Networks}}
 
 ```dotenv
 SUB2API_NETWORK=sub2api_default
-ADAPTER_IMAGE=decisionadaptor:local
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.1.0
 
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_API_KEY=填写真实OpenAI_API_Key
@@ -64,16 +73,17 @@ openssl rand -hex 32
 
 两个密钥必须不同。`OPENAI_API_KEY` 只用于适配器调用 OpenAI；`ADAPTER_API_KEY` 只用于 Sub2API 调用适配器。
 
-### 3. 构建并启动
+### 3. 拉取镜像并启动
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose ps
 docker compose exec -T decisions-adapter /adapter healthcheck
 docker compose logs --tail=100 decisions-adapter
 ```
 
-首次启动需下载 Go 构建镜像。最终镜像不包含 Go 工具链或 shell。不要在该容器内执行 `sh`、`curl` 或 `wget`；健康检查由二进制自带的子命令完成。
+Docker 会自动选择主机对应的 `amd64` 或 `arm64` 镜像。默认 Compose 只有 `image`，没有 `build`，部署过程不在服务器编译代码。运行镜像不包含 shell；健康检查由二进制自带的子命令完成。
 
 Compose 配置已包含只读根文件系统、非 root 用户、移除全部 Linux capabilities、禁止获取新权限及日志轮转。它没有 `ports` 项，不需要修改你的 Caddy 配置。
 
@@ -119,8 +129,7 @@ Sub2API 会追加 `/v1/systemone`，所以此处的 Base URL **不加 `/v1`**。
 | `HTTPS_PROXY` | 空 | 可选 HTTPS 上游代理 |
 | `NO_PROXY` | 空 | 不经过代理的主机、IP、CIDR，可用逗号分隔 |
 | `SUB2API_NETWORK` | 无 | Compose 使用的现有 Docker 网络名 |
-| `ADAPTER_IMAGE` | `decisionadaptor:local` | Compose 镜像名；部署已发布镜像时可改为版本标签或 digest |
-| `ADAPTER_VERSION` | `0.1.0-dev` | 本地构建时写入的版本号 |
+| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:0.1.0` | Compose 使用的发布镜像；可固定其他版本标签或 digest |
 
 支持 Go 标准代理环境变量及其小写形式；大写优先。程序在启动时检查配置，非法配置直接退出。`OPENAI_BASE_URL` 禁止 URL 内凭据、query 和 fragment；末尾斜杠会规范化。不允许请求调用者覆盖上游地址或上游鉴权。
 
@@ -284,55 +293,75 @@ unset TEST_ADAPTER_KEY ADAPTER_IP
 
 ## 六、升级与回滚
 
-### 本地构建
+### 升级镜像
 
-先保留当前运行镜像，并备份配置：
+先备份配置，并保留当前正在使用的镜像供回滚：
 
 ```bash
 cp .env .env.backup
+cp docker-compose.yml docker-compose.yml.backup
 chmod 600 .env.backup
 docker image tag "$(docker inspect --format '{{.Image}}' decisions-adapter)" decisionadaptor:rollback
-git fetch --tags
 ```
 
-切换到你要部署的、实际存在的版本标签或提交，再执行：
+在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 选择已发布的新版本，查看变更说明。将 `.env` 的 `ADAPTER_IMAGE` 改为该版本的镜像标签或发布说明中的完整 digest，然后执行：
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose exec -T decisions-adapter /adapter healthcheck
 ```
 
-检查版本、日志，并重新进行 Sub2API API Key 测试。保留旧镜像直到确认联调通过。
+如果新版本要求调整 Compose，同步下载该 Release 的 `docker-compose.yml`，并与备份核对你自己的网络、端口及超时修改。环境变量模板只用于对照新增配置，不要覆盖当前 `.env` 中的密钥。
 
-回滚时，将 `.env` 中的 `ADAPTER_IMAGE` 改为 `decisionadaptor:rollback`；如果配置也需要回滚，先恢复对应备份，再执行：
+检查版本、日志，并重新进行 Sub2API API Key 测试。确认联调通过前保留备份和回滚镜像。生产部署建议固定完整版本标签或 `ghcr.io/…@sha256:…`，不要只依赖 `latest`。
+
+### 回滚镜像
+
+将 `.env` 中的 `ADAPTER_IMAGE` 改为 `decisionadaptor:rollback`。如果升级也修改了 Compose 或环境配置，先恢复匹配的备份，然后设置该回滚镜像名。执行：
 
 ```bash
 docker compose up -d --no-build --pull never
 docker compose exec -T decisions-adapter /adapter healthcheck
 ```
 
-### 已发布镜像
-
-当仓库已成功发布相应版本后，将 `ADAPTER_IMAGE` 改为例如：
-
-```dotenv
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.1.0
-```
-
-然后：
+也可以直接改回已知可用的旧版本标签或 digest，再拉取和启动：
 
 ```bash
 docker compose pull
-docker compose up -d --no-build
+docker compose up -d
 ```
 
-此处 `0.1.0` 是版本格式示例；请先在仓库 Releases/Packages 页面确认版本确实存在。生产部署建议固定版本，或使用发布说明里的 `ghcr.io/…@sha256:…`，不要只依赖 `latest`。回滚同理：改回已知可用的旧标签或 digest，再 pull 和启动。
+### 镜像访问
 
-首次发布 GHCR 包后，仓库所有者需要确认包的可见性和访问权限；公共仓库不应被当作“包一定允许匿名拉取”的保证。若包为私有，部署主机须先用有读取权限的账号登录 GHCR。
+镜像地址为 `ghcr.io/coderdoubleflower/decisionadaptor`。如拉取时出现访问权限错误，先确认 Release 对应的镜像已发布、网络可访问 GHCR，以及包的可见性。私有包需要部署主机先使用有读取权限的账号登录 GHCR。
 
 ## 七、开发、CI 和发布
 
-使用受支持的 Go 1.26 或 1.27。当前 Docker 构建基于 Go 1.27.5；最终运行镜像不含编译器。
+本节用于开发和维护源码。按前面的镜像方式部署，只需要两个配置文件。
+
+### 本地开发构建
+
+需要修改源码时，再克隆仓库：
+
+```bash
+git clone https://github.com/CoderDoubleflower/DecisionAdaptor.git
+cd DecisionAdaptor
+cp .env.example .env
+chmod 600 .env
+```
+
+填写 `.env` 的密钥和 Docker 网络后，显式叠加开发构建配置：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
+`docker-compose.build.yml` 添加 `build` 并将镜像名固定为 `decisionadaptor:local`，避免覆盖 `.env` 中的发布镜像标签。开发构建可通过 `ADAPTER_VERSION`、`ADAPTER_COMMIT` 和 `ADAPTER_BUILD_TIME` 写入版本信息；默认分别为 `0.1.0-dev`、`unknown`、`unknown`。普通部署无需这些变量。
+
+### 测试与持续集成
+
+本地测试使用受支持的 Go 1.26 或 1.27。当前 Docker 构建基于 Go 1.27.5；最终运行镜像不含编译器。
 
 ```bash
 go test ./...
@@ -346,9 +375,11 @@ go build -o bin/adapter ./cmd/adapter
 
 CI 在分支提交和 PR 上运行 Go 1.26/1.27 测试、race、vet、格式检查、Compose 校验、amd64 镜像构建/健康检查以及 arm64 镜像构建。容器镜像大小写入 CI 摘要；20 MB 是目标，实际以构建产物为准。
 
+### 版本发布
+
 发布工作流在推送 `v*` 版本标签后运行，先复用 CI，再：
 
-1. 生成完整源码压缩包、两个架构的 Linux 二进制压缩包及 SHA256 校验文件。
+1. 提供可单独下载的 `docker-compose.yml` 和 `env.example` 部署文件，同时生成完整源码压缩包、两个架构的 Linux 二进制压缩包及 SHA256 校验文件。
 2. 构建并发布双架构 GHCR 镜像。
 3. 创建 GitHub Release，附产物及镜像 digest。
 4. 稳定版本提供完整版本、主次版本和 `latest` 标签；预发布版本不会覆盖稳定 `latest`。

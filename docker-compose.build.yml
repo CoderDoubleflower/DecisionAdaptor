@@ -1,0 +1,12 @@
+# Development only: explicitly combine this with docker-compose.yml.
+# The fixed local tag prevents a build from replacing a released image tag.
+services:
+  decisions-adapter:
+    image: decisionadaptor:local
+    pull_policy: never
+    build:
+      context: .
+      args:
+        VERSION: ${ADAPTER_VERSION:-0.1.0-dev}
+        COMMIT: ${ADAPTER_COMMIT:-unknown}
+        BUILD_TIME: ${ADAPTER_BUILD_TIME:-unknown}

@@ -39,7 +39,7 @@ jobs:
         with:
           go-version: "1.27.x"
           cache: false
-      - name: Build source and binary archives
+      - name: Build source, binary archives and deployment files
         shell: bash
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -62,7 +62,10 @@ jobs:
             tar -C dist -czf "${bundle}.tar.gz" "$(basename "$bundle")"
             rm -rf "$bundle"
           done
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          cp docker-compose.yml dist/docker-compose.yml
+          sed "s|^ADAPTER_IMAGE=.*|ADAPTER_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}|" \
+            .env.example > dist/env.example
+          (cd dist && sha256sum *.tar.gz *.zip docker-compose.yml env.example > SHA256SUMS)
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Container tags and labels
         id: meta
@@ -101,11 +104,12 @@ jobs:
           DIGEST: ${{ steps.image.outputs.digest }}
         shell: bash
         run: |
-          printf 'Container image: `%s@%s`\n\nSee README.md for deployment instructions.\n' "$IMAGE" "$DIGEST" > dist/release-notes.md
+          printf 'Container image: `%s@%s`\n\nDownload docker-compose.yml and env.example (save as .env), fill in your configuration, then run docker compose pull and docker compose up -d. No source checkout or server-side build is needed.\n\nSee README.md for deployment instructions.\n' "$IMAGE" "$DIGEST" > dist/release-notes.md
           flags=(--verify-tag --generate-notes --title "$RELEASE_TAG" --notes-file dist/release-notes.md)
           if [[ "$RELEASE_TAG" == *-* ]]; then
             flags+=(--prerelease --latest=false)
           else
             flags+=(--latest)
           fi
-          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS "${flags[@]}"
+          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+            dist/docker-compose.yml dist/env.example "${flags[@]}"
