@@ -33,7 +33,7 @@ LABEL org.opencontainers.image.title="DecisionAdaptor" \
       org.opencontainers.image.created=$BUILD_TIME
 COPY --from=build /out/adapter /adapter
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=build --chown=65532:65532 /out/data /data
+COPY --from=build --chown=65532:65532 --chmod=0700 /out/data /data
 COPY LICENSE THIRD_PARTY_NOTICES.md /licenses/
 USER 65532:65532
 EXPOSE 8080

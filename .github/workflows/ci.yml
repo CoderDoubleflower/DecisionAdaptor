@@ -105,10 +105,15 @@ jobs:
             -e DATA_DIR=/data \
             -v decisions-adapter-ci-data:/data \
             decisionadaptor:ci
+          volume_path="$(docker volume inspect --format '{{.Mountpoint}}' decisions-adapter-ci-data)"
+          sudo stat --format='data volume: uid=%u gid=%g mode=%a' "$volume_path"
           wait_for_health() {
             for attempt in $(seq 1 20); do
               if docker exec decisions-adapter-ci /adapter healthcheck; then
                 return 0
+              fi
+              if [ "$(docker inspect --format '{{.State.Running}}' decisions-adapter-ci)" != true ]; then
+                break
               fi
               sleep 1
             done
