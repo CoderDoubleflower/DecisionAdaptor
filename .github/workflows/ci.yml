@@ -59,7 +59,7 @@ jobs:
           docker compose config --quiet
           docker run -d --name decisions-adapter-ci --read-only \
             --cap-drop ALL --security-opt no-new-privileges:true \
-            -e OPENAI_API_KEY=ci-upstream-placeholder \
+            -e 'OPENAI_API_KEYS=["ci-upstream-placeholder-1","ci-upstream-placeholder-2"]' \
             -e ADAPTER_API_KEY=ci-local-placeholder \
             decisionadaptor:ci
           ready=false

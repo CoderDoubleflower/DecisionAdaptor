@@ -126,6 +126,7 @@ func TestHealthcheckDoesNotRequireKeysOrUseEnvironmentProxy(t *testing.T) {
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
 	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENAI_API_KEYS", "")
 	t.Setenv("ADAPTER_API_KEY", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"status":"ok"}`)

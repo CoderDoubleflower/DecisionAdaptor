@@ -3,7 +3,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -14,12 +16,14 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	DefaultListenAddr            = ":8080"
 	DefaultOpenAIBaseURL         = "https://api.openai.com/v1"
 	DefaultOpenAIModel           = "gpt-6-luna"
+	DefaultOpenAIKeyCooldown     = time.Minute
 	DefaultTimeout               = 8 * time.Second
 	DefaultMaxRequestBytes       = 4 << 20
 	DefaultMaxResponseBytes      = 1 << 20
@@ -28,14 +32,22 @@ const (
 	MaxTimeoutMS          = 300000
 	MaxBodyBytes          = 64 << 20
 	MaxConcurrentRequests = 4096
+	MaxOpenAIAPIKeys      = 128
+	// Covers 128 maximum-length keys, even with every byte encoded as \uXXXX.
+	// Decoding also stops before processing a 129th array item.
+	MaxOpenAIKeysJSONBytes = 4 << 20
 )
 
 // Config holds settings used by the server and its shared upstream client.
 // It contains secrets and must never be logged or formatted as a whole.
 type Config struct {
-	ListenAddr            string
-	OpenAIBaseURL         string
+	ListenAddr    string
+	OpenAIBaseURL string
+	// OpenAIAPIKey preserves the legacy single-key setting. OpenAIAPIKeys is
+	// the canonical, nonempty pool after Load, including single-key configs.
 	OpenAIAPIKey          string
+	OpenAIAPIKeys         []string
+	OpenAIKeyCooldown     time.Duration
 	OpenAIModel           string
 	AdapterAPIKey         string
 	Timeout               time.Duration
@@ -75,16 +87,24 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	cfg.OpenAIAPIKey = getenv("OPENAI_API_KEY")
-	if err := validateKey("OPENAI_API_KEY", cfg.OpenAIAPIKey); err != nil {
+	cfg.OpenAIAPIKeys, err = loadOpenAIKeys(cfg.OpenAIAPIKey, getenv("OPENAI_API_KEYS"))
+	if err != nil {
 		return Config{}, err
 	}
 	cfg.AdapterAPIKey = getenv("ADAPTER_API_KEY")
 	if err := validateKey("ADAPTER_API_KEY", cfg.AdapterAPIKey); err != nil {
 		return Config{}, err
 	}
-	if cfg.OpenAIAPIKey == cfg.AdapterAPIKey {
-		return Config{}, fmt.Errorf("OPENAI_API_KEY and ADAPTER_API_KEY must be different")
+	for _, key := range cfg.OpenAIAPIKeys {
+		if key == cfg.AdapterAPIKey {
+			return Config{}, fmt.Errorf("OPENAI_API_KEY or any OPENAI_API_KEYS entry must be different from ADAPTER_API_KEY")
+		}
 	}
+	cooldownMS, err := boundedInt("OPENAI_KEY_COOLDOWN_MS", value("OPENAI_KEY_COOLDOWN_MS", "60000"), 1000, 3600000)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.OpenAIKeyCooldown = time.Duration(cooldownMS) * time.Millisecond
 	cfg.OpenAIModel = value("OPENAI_MODEL", DefaultOpenAIModel)
 	if !printableToken(cfg.OpenAIModel, 256) {
 		return Config{}, fmt.Errorf("OPENAI_MODEL must be a nonempty printable ASCII token of at most 256 bytes")
@@ -134,6 +154,64 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func loadOpenAIKeys(single, rawPool string) ([]string, error) {
+	if single != "" && rawPool != "" {
+		return nil, fmt.Errorf("configure only one of OPENAI_API_KEY or OPENAI_API_KEYS")
+	}
+	if rawPool == "" {
+		if single == "" {
+			return nil, fmt.Errorf("OPENAI_API_KEY or OPENAI_API_KEYS is required")
+		}
+		if err := validateKey("OPENAI_API_KEY", single); err != nil {
+			return nil, err
+		}
+		return []string{single}, nil
+	}
+	badJSON := func() ([]string, error) {
+		return nil, fmt.Errorf("OPENAI_API_KEYS must be a JSON array of 1 to 128 distinct nonempty API key strings")
+	}
+	if len(rawPool) > MaxOpenAIKeysJSONBytes {
+		return nil, fmt.Errorf("OPENAI_API_KEYS JSON must not exceed 4194304 bytes")
+	}
+	// encoding/json replaces invalid UTF-8; reject it before decoding rather
+	// than permitting an environment value to be silently repaired.
+	if !utf8.ValidString(rawPool) {
+		return badJSON()
+	}
+	decoder := json.NewDecoder(strings.NewReader(rawPool))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('[') {
+		return badJSON()
+	}
+	keys := make([]string, 0, 1)
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		if len(keys) >= MaxOpenAIAPIKeys {
+			return badJSON()
+		}
+		var key string
+		if err := decoder.Decode(&key); err != nil {
+			return badJSON()
+		}
+		if err := validateKey("OPENAI_API_KEYS", key); err != nil {
+			return nil, err
+		}
+		if _, exists := seen[key]; exists {
+			return nil, fmt.Errorf("OPENAI_API_KEYS must not contain duplicate keys")
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim(']') || len(keys) == 0 {
+		return badJSON()
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return badJSON()
+	}
+	return keys, nil
 }
 
 func boundedInt(name, raw string, min, max int64) (int64, error) {

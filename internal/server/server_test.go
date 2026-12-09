@@ -351,3 +351,124 @@ func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
 		})
 	}
 }
+
+func TestAvailabilitySelectionAndPrivateLogs(t *testing.T) {
+	keys := []string{"test-pool-secret-first", "test-pool-secret-second", "test-pool-secret-third"}
+	steps := []struct {
+		keyIndex, upstreamStatus, responseStatus int
+		state, code                              string
+	}{
+		{0, 200, 200, "ready", ""},
+		{0, 200, 200, "ready", ""},
+		{0, 401, 502, "disabled", "upstream_authentication_failed"},
+		{1, 200, 200, "ready", ""},
+		{1, 200, 200, "ready", ""},
+		{1, 429, 429, "cooling_down", "upstream_rate_limited"},
+		{2, 200, 200, "ready", ""},
+		{2, 403, 502, "cooling_down", "upstream_authentication_failed"},
+	}
+	var calls atomic.Int32
+	s, logs := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		index := int(calls.Add(1)) - 1
+		if index >= len(steps) {
+			t.Error("unavailable pool or internal retry contacted upstream")
+			w.WriteHeader(500)
+			return
+		}
+		step := steps[index]
+		if r.Header.Get("Authorization") != "Bearer "+keys[step.keyIndex] {
+			t.Errorf("request %d selected the wrong configured key index", index+1)
+		}
+		// A remote ID that echoes an unselected key must also be discarded.
+		w.Header().Set("X-Request-ID", keys[(step.keyIndex+1)%len(keys)])
+		if step.upstreamStatus == 429 {
+			w.Header().Set("Retry-After", "60")
+		}
+		w.WriteHeader(step.upstreamStatus)
+		if step.upstreamStatus == 200 {
+			_, _ = io.WriteString(w, validResponse)
+		} else {
+			_, _ = io.WriteString(w, strings.Join(keys, ",")+adapterSecret+auditText+auditRule)
+		}
+	}, func(cfg *config.Config) {
+		cfg.OpenAIAPIKey = ""
+		cfg.OpenAIAPIKeys = keys
+	})
+	body := requestBody(t)
+	for index, step := range steps {
+		logs.Reset()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, auditRequest(body, adapterSecret))
+		if w.Code != step.responseStatus || calls.Load() != int32(index+1) {
+			t.Fatalf("request %d: status=%d calls=%d", index+1, w.Code, calls.Load())
+		}
+		if step.code != "" && errorCode(t, w) != step.code {
+			t.Errorf("request %d: unexpected failure code", index+1)
+		}
+		if step.upstreamStatus == 429 && w.Header().Get("Retry-After") != "60" {
+			t.Error("lost upstream Retry-After")
+		}
+		var event struct {
+			KeyID     string `json:"upstream_key_id"`
+			KeyState  string `json:"upstream_key_state"`
+			RequestID string `json:"upstream_request_id"`
+		}
+		if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+			t.Fatal("invalid audit log JSON")
+		}
+		wantID := []string{"key_1", "key_2", "key_3"}[step.keyIndex]
+		if event.KeyID != wantID || event.KeyState != step.state || event.RequestID != "" {
+			t.Errorf("request %d: incorrect key metadata or unsanitized remote ID", index+1)
+		}
+		for _, private := range append(append([]string{}, keys...), adapterSecret, auditText, auditRule) {
+			if strings.Contains(logs.String(), private) || strings.Contains(w.Body.String(), private) {
+				t.Error("credential or private audit data leaked")
+			}
+		}
+	}
+	logs.Reset()
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, auditRequest(body, adapterSecret))
+	if w.Code != 503 || errorCode(t, w) != "upstream_keys_unavailable" || calls.Load() != int32(len(steps)) {
+		t.Fatalf("unavailable pool did not fail without an upstream call: status=%d calls=%d", w.Code, calls.Load())
+	}
+	if w.Header().Get("Retry-After") == "" || strings.Contains(w.Body.String(), `"answers"`) {
+		t.Error("unavailable pool lost recovery hint or returned audit answers")
+	}
+	var event map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &event); err != nil || event["upstream_key_id"] != "" || event["upstream_status_code"] != float64(0) {
+		t.Error("pool exhaustion log claimed a selected key or an upstream response")
+	}
+	// Local liveness must remain independent of credential availability.
+	health := httptest.NewRecorder()
+	s.ServeHTTP(health, httptest.NewRequest("GET", "/healthz", nil))
+	if health.Code != 200 || calls.Load() != int32(len(steps)) {
+		t.Error("healthcheck depended on upstream availability")
+	}
+}
+
+func TestAllCredentialsDisabledReturnsNoRetryHint(t *testing.T) {
+	var calls atomic.Int32
+	s, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}, func(cfg *config.Config) {
+		cfg.OpenAIAPIKey = ""
+		cfg.OpenAIAPIKeys = []string{"disabled-test-key-one", "disabled-test-key-two"}
+	})
+	body := requestBody(t)
+	for attempt := 0; attempt < 4; attempt++ {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, auditRequest(body, adapterSecret))
+		want := http.StatusBadGateway
+		if attempt >= 2 {
+			want = http.StatusServiceUnavailable
+		}
+		if w.Code != want || w.Header().Get("Retry-After") != "" {
+			t.Fatalf("attempt %d: status=%d unexpected retry hint=%t", attempt+1, w.Code, w.Header().Get("Retry-After") != "")
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("disabled credentials reused: calls=%d", calls.Load())
+	}
+}

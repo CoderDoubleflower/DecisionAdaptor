@@ -72,16 +72,43 @@
 
 [重试逻辑](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2011-L2054)在 Sub2API 内根据 `RetryCount` 执行。适配器自身不重试，并不消除调用方产生的重试。
 
+## v0.2 上游 Key 可用性切换
+
+本节记录适配器自身的选择策略，依据为 [配置加载](../internal/config/config.go)、[Key 状态及选择](../internal/upstream/key_pool.go)和[上游调用](../internal/upstream/client.go)。这些 Key 仅用于适配器到 OpenAI 的链路；Sub2API 仍然使用一个 `ADAPTER_API_KEY` 调用同一接口。
+
+配置接受 `OPENAI_API_KEY` 单 Key，或者 `OPENAI_API_KEYS` JSON 数组，二者只能有一个非空。数组含 1–128 个不同的 Key；任一上游 Key 与本地 `ADAPTER_API_KEY` 相同均启动失败。
+
+选择策略是持续使用当前可用 Key。只有当前 Key 不可用时，后续请求才从当前位置按配置顺序循环查找，跳过冷却及禁用项。已恢复的早期 Key 不抢占健康的当前 Key，因此没有按请求均摊或平均分流的承诺。
+
+| 上游状态 | 本项目的 Key 状态更新 |
+|---|---|
+| 401 | 禁用至进程重启 |
+| 403 | 冷却 10 分钟 |
+| 429 | 有效未来 `Retry-After` 优先；否则按 `OPENAI_KEY_COOLDOWN_MS` 冷却，默认 60000 毫秒，配置范围 1000–3600000 毫秒 |
+| 网络错误、超时、5xx 等其他失败 | 不禁用或冷却 Key |
+
+每个审计请求最多一次上游 HTTP 调用；失败请求直接返回错误，不在同一请求内换 Key 再调用。全池不可用时返回 503 `upstream_keys_unavailable`，有冷却项则按最早恢复时间返回 `Retry-After` 秒数；全因 401 禁用时没有该响应头。状态仅保存在内存中，重启会清除状态。日志使用配置序号 `key_1`、`key_2`，不输出密钥或密钥末尾。
+
+[OpenAI 官方限额文档](https://developers.openai.com/api/docs/guides/rate-limits#how-do-these-rate-limits-work)说明限额按组织与项目层级执行。因此，同一组织/项目创建多个 Key 不会按 Key 数倍增其共享额度。[响应头说明](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers)将 `Retry-After` 用于临时限流等等待指引；本项目遵循有效未来值，允许其长于默认冷却。对于无有效未来值的 429，本项目采用固定可配置回退冷却；它不通过读取错误正文区分临时限流与额度不足，因此恢复 Key 可用状态不代表真实额度或权限已经恢复。
+
+Sub2API 的参考 TypeSafe 客户端返回状态码但不解析 `Retry-After`；其自身重试使用 `RetryCount` 与实现内的等待间隔。适配器返回该响应头不保证 Sub2API 会按它等待，也不改变前述失败放行语义。内置 API Key 测试只触发一次当前 Key 的实际调用，不能作为整个上游 Key 池均可用的证明。
+
+### Sub2API 对适配器 Key 的冻结
+
+参考版本的 [`markAPIKeyError` 与状态码处理](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2731-L2763)会冻结它管理的审计 API Key。[冻结时长常量](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L81-L83)将 429 的冻结时长设为 1 分钟、一般 HTTP 错误设为 10 秒。
+
+这里 Sub2API 管理的是本地 `ADAPTER_API_KEY`，与适配器管理的多个上游 Key 属于两层状态。适配器把上游 401/403 映射为 502，因此 Sub2API 对该本地 Key 使用一般错误的 10 秒冻结；上游 429 继续返回 429，触发 1 分钟冻结。即使池内仍有可用的其他上游 Key，下一次实际调用也可能要等 Sub2API 冻结期结束。每个审计最多一次上游调用的原则继续有效，本项目不在当前失败请求内重试。
+
 ## LLM Proxy 参考与差异
 
 参考文件：[decisions_bridge.py](https://github.com/zwldarren/llm-proxy/blob/38fe37a41a1240ed77adaaded524be7e247b9020/src/llm_proxy/models/decisions_bridge.py)。
 
 本项目只参考其中 System One 与 Decisions 的字段映射，用 Go 独立实现。与通用桥接器相比：
 
-- v0.1 仅实现 Sub2API 使用的文本 `noul` 类型，不支持 choice/score 或 criteria 扩展。
+- v0.2 的协议转换范围仍是 Sub2API 使用的文本 `noul` 类型，不支持 choice/score 或 criteria 扩展。
 - 按 `answer.name` 匹配，不依赖上游数组顺序。
 - 任何缺失、重复、未知、拒绝或非法概率导致整次失败。
-- 不引入网关、数据库、Redis、调度、费用统计或模型重写。
+- 只在上游调用层增加 API Key 可用性选择，不引入通用网关、数据库、Redis、模型调度、费用统计或模型重写。
 
 原项目 MIT 版权和许可全文已保留在 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 

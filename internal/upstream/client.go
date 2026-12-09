@@ -34,17 +34,26 @@ type Metadata struct {
 	RequestID    string
 	Duration     time.Duration
 	UsageDetails bridge.UsageDetails
+	KeyID        string
+	KeyState     string
 }
 
 type Client struct {
 	httpClient       *http.Client
 	endpoint         string
-	apiKey           string
-	adapterKey       string
+	keys             *keyPool
+	secrets          []string
 	maxResponseBytes int64
 }
 
 func New(cfg config.Config) *Client {
+	keys := append([]string(nil), cfg.OpenAIAPIKeys...)
+	if len(keys) == 0 && cfg.OpenAIAPIKey != "" {
+		// Preserve callers that construct the original single-key Config.
+		keys = []string{cfg.OpenAIAPIKey}
+	}
+	secrets := append([]string(nil), keys...)
+	secrets = append(secrets, cfg.AdapterAPIKey, cfg.OpenAIAPIKey)
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -69,8 +78,8 @@ func New(cfg config.Config) *Client {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		endpoint:         cfg.OpenAIBaseURL + "/decisions",
-		apiKey:           cfg.OpenAIAPIKey,
-		adapterKey:       cfg.AdapterAPIKey,
+		keys:             newKeyPool(keys, cfg.OpenAIKeyCooldown, time.Now),
+		secrets:          secrets,
 		maxResponseBytes: cfg.MaxResponseBytes,
 	}
 }
@@ -90,7 +99,17 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	if err != nil {
 		return nil, meta, newError(http.StatusInternalServerError, "upstream_configuration_error", "Could not create the upstream request")
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	key, retryAfter, available := c.keys.selectKey()
+	if !available {
+		failure := newError(http.StatusServiceUnavailable, "upstream_keys_unavailable", "No upstream API key is currently available")
+		failure.RetryAfter = retryAfter
+		return nil, meta, failure
+	}
+	meta.KeyID = key.id
+	// A concurrent failure can make this key unavailable while this request
+	// succeeds. Observe its latest state; success never clears that failure.
+	defer func() { meta.KeyState = c.keys.state(key.index) }()
+	req.Header.Set("Authorization", "Bearer "+key.secret)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
@@ -99,7 +118,8 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	}
 	defer resp.Body.Close()
 	meta.StatusCode = resp.StatusCode
-	meta.RequestID = safeRequestID(resp.Header.Get("X-Request-ID"), c.apiKey, c.adapterKey)
+	meta.RequestID = safeRequestID(resp.Header.Get("X-Request-ID"), c.secrets...)
+	c.keys.observeStatus(key.index, resp.StatusCode, resp.Header.Get("Retry-After"))
 	if resp.StatusCode != http.StatusOK {
 		// Do not read, return, or log an upstream error body. It can echo input.
 		switch {

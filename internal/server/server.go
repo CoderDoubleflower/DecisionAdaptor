@@ -176,6 +176,7 @@ func (s *Server) logAudit(r *http.Request, e auditEvent, duration time.Duration)
 	// Log the configured model, never text supplied in an upstream model field.
 	s.logger.LogAttrs(r.Context(), level, "audit_request",
 		slog.String("request_id", e.requestID), slog.String("upstream_request_id", e.upstream.RequestID),
+		slog.String("upstream_key_id", e.upstream.KeyID), slog.String("upstream_key_state", e.upstream.KeyState),
 		slog.Int("status_code", e.status), slog.Int("upstream_status_code", e.upstream.StatusCode),
 		slog.String("model", s.cfg.OpenAIModel), slog.Int64("duration_ms", duration.Milliseconds()),
 		slog.Int64("upstream_duration_ms", e.upstream.Duration.Milliseconds()),

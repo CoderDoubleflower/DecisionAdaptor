@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	version   = "0.1.0-dev"
+	version   = "0.2.0-dev"
 	commit    = "unknown"
 	buildTime = "unknown"
 )
@@ -82,7 +82,8 @@ func run() int {
 	defer stop()
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(listener) }()
-	logger.Info("Adapter started", "version", version, "commit", commit, "listen_addr", cfg.ListenAddr, "model", cfg.OpenAIModel)
+	logger.Info("Adapter started", "version", version, "commit", commit, "listen_addr", cfg.ListenAddr, "model", cfg.OpenAIModel,
+		"upstream_key_count", len(cfg.OpenAIAPIKeys), "upstream_key_selection", "availability")
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {
