@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+/adapter
+/bin/
+/dist/
+/coverage.out
+/coverage.html
+*.test
+*.log
+.DS_Store

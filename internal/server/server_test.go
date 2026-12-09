@@ -1,0 +1,353 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/config"
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/upstream"
+)
+
+const (
+	adapterSecret = "test-adapter-secret-unique"
+	openAISecret  = "test-openai-secret-unique"
+	auditText     = "私密用户文本 NEVER-LOG-USER-INPUT 🧪"
+	auditRule     = "私密规则 NEVER-LOG-INSTRUCTIONS，请判断风险"
+)
+
+func requestBody(t *testing.T) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"model": "gpt-6-luna", "state": auditText,
+		"questions": map[string]any{
+			"illicit/violent": map[string]string{"type": "noul", "instructions": auditRule},
+			"custom":          map[string]string{"type": "noul", "instructions": "自定义规则"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+const validResponse = `{"model":"gpt-6-luna-actual","answers":[{"name":"illicit/violent","type":"predicate","probability":0},{"name":"custom","type":"predicate","probability":1}],"usage":{"input_tokens":42,"output_tokens":3,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":4}}}`
+
+func newTestServer(t *testing.T, handler http.HandlerFunc, mutate func(*config.Config)) (*Server, *bytes.Buffer) {
+	t.Helper()
+	remote := httptest.NewServer(handler)
+	t.Cleanup(remote.Close)
+	cfg, err := config.LoadFrom(func(key string) string {
+		return map[string]string{"OPENAI_API_KEY": openAISecret, "ADAPTER_API_KEY": adapterSecret, "OPENAI_BASE_URL": remote.URL + "/v1"}[key]
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	client := upstream.New(cfg)
+	t.Cleanup(client.CloseIdleConnections)
+	logs := new(bytes.Buffer)
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	return New(cfg, client, logger, BuildInfo{Version: "test", Commit: "abc", BuildTime: "now"}), logs
+}
+
+func auditRequest(body, key string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/v1/systemone", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		r.Header.Set("Authorization", "Bearer "+key)
+	}
+	return r
+}
+
+func errorCode(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var envelope struct {
+		Error struct{ Code, Message, Type string }
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("non-JSON error: %s", w.Body.String())
+	}
+	if envelope.Error.Code == "" || envelope.Error.Message == "" || envelope.Error.Type == "" {
+		t.Fatalf("incomplete error: %s", w.Body.String())
+	}
+	return envelope.Error.Code
+}
+
+func TestAuditRoundTripAndPrivateLogs(t *testing.T) {
+	var calls atomic.Int32
+	s, logs := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/v1/decisions" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+openAISecret {
+			t.Error("wrong upstream credential")
+		}
+		if r.Header.Get("X-User-Secret") != "" || r.Header.Get("X-Request-ID") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("forwarded caller headers")
+		}
+		var body struct {
+			Model, Input string
+			Questions    []struct{ Name, Type, Instructions string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if body.Input != auditText || body.Model != "gpt-6-luna" || len(body.Questions) != 2 {
+			t.Errorf("unexpected request: %+v", body)
+		}
+		if len(body.Questions) == 2 && (body.Questions[0].Name != "custom" || body.Questions[1].Name != "illicit/violent" || body.Questions[1].Instructions != auditRule || body.Questions[1].Type != "predicate") {
+			t.Error("changed question mapping or instructions")
+		}
+		w.Header().Set("X-Request-ID", "req_remote-123")
+		_, _ = io.WriteString(w, validResponse)
+	}, nil)
+	r := auditRequest(requestBody(t), adapterSecret)
+	r.Header.Set("X-User-Secret", "NEVER-FORWARD")
+	r.Header.Set("X-Request-ID", "caller-controlled-id")
+	r.Header.Set("Cookie", "sensitive=cookie")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("got %d upstream calls", calls.Load())
+	}
+	if id := w.Header().Get("X-Request-ID"); len(id) != 32 || id == "caller-controlled-id" {
+		t.Errorf("invalid generated request id: %q", id)
+	}
+	var got struct {
+		Model   string
+		Answers map[string]struct {
+			Type string
+			Noul float64
+		}
+		Usage struct {
+			InputTokens  int64 `json:"input_tokens"`
+			OutputTokens int64 `json:"output_tokens"`
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "gpt-6-luna-actual" || len(got.Answers) != 2 || got.Answers["custom"].Noul != 1 || got.Answers["illicit/violent"].Noul != 0 || got.Answers["custom"].Type != "noul" || got.Usage.InputTokens != 42 || got.Usage.OutputTokens != 3 {
+		t.Fatalf("wrong response: %s", w.Body.String())
+	}
+	var event map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+		t.Fatalf("invalid log: %s", logs.String())
+	}
+	if event["status_code"] != float64(200) || event["upstream_status_code"] != float64(200) || event["upstream_request_id"] != "req_remote-123" || event["question_count"] != float64(2) || event["input_tokens"] != float64(42) || event["cached_tokens"] != float64(12) || event["cache_write_tokens"] != float64(4) {
+		t.Fatalf("missing log metadata: %s", logs.String())
+	}
+	for _, secret := range []string{adapterSecret, openAISecret, auditText, auditRule, "NEVER-FORWARD", "sensitive=cookie", "caller-controlled-id"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("private value leaked to log: %q", secret)
+		}
+	}
+}
+
+func TestAuthenticationAndValidation(t *testing.T) {
+	var calls atomic.Int32
+	s, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, validResponse)
+	}, nil)
+	for _, tc := range []struct {
+		name, key, body string
+		status          int
+		edit            func(*http.Request)
+	}{
+		{name: "missing key", body: requestBody(t), status: 401},
+		{name: "wrong key", key: "wrong", body: requestBody(t), status: 401},
+		{name: "upstream key cannot authenticate", key: openAISecret, body: requestBody(t), status: 401},
+		{name: "trailing space", key: adapterSecret + " ", body: requestBody(t), status: 401},
+		{name: "duplicate authorization", key: adapterSecret, body: requestBody(t), status: 401, edit: func(r *http.Request) { r.Header.Add("Authorization", "Bearer "+adapterSecret) }},
+		{name: "malformed JSON", key: adapterSecret, body: `{"state":"` + auditText, status: 400},
+		{name: "wrong model", key: adapterSecret, body: strings.Replace(requestBody(t), "gpt-6-luna", "different-model", 1), status: 400},
+		{name: "wrong type", key: adapterSecret, body: strings.ReplaceAll(requestBody(t), "noul", "score"), status: 400},
+		{name: "empty questions", key: adapterSecret, body: `{"state":"hello","questions":{}}`, status: 400},
+		{name: "empty text", key: adapterSecret, body: `{"state":"","questions":{"x":{"type":"noul","instructions":"rule"}}}`, status: 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := auditRequest(tc.body, tc.key)
+			if tc.edit != nil {
+				tc.edit(r)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("got %d: %s", w.Code, w.Body.String())
+			}
+			_ = errorCode(t, w)
+			if strings.Contains(w.Body.String(), auditText) || strings.Contains(w.Body.String(), openAISecret) || strings.Contains(w.Body.String(), adapterSecret) {
+				t.Error("sensitive value in error")
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("invalid requests reached upstream %d times", calls.Load())
+	}
+}
+
+func TestEndpoints(t *testing.T) {
+	var calls atomic.Int32
+	s, _ := newTestServer(t, func(http.ResponseWriter, *http.Request) { calls.Add(1) }, nil)
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		allow        string
+	}{
+		{"GET", "/healthz", 200, ""}, {"GET", "/version", 200, ""},
+		{"POST", "/healthz", 405, "GET"}, {"POST", "/version", 405, "GET"},
+		{"GET", "/v1/systemone", 405, "POST"}, {"PUT", "/v1/systemone", 405, "POST"},
+		{"POST", "/v1/systemone/", 404, ""}, {"POST", "/v1/decisions", 404, ""},
+		{"POST", "/v1/chat/completions", 404, ""}, {"GET", "/", 404, ""},
+	} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.status || w.Header().Get("Allow") != tc.allow {
+			t.Errorf("%s %s: %d Allow=%q", tc.method, tc.path, w.Code, w.Header().Get("Allow"))
+		}
+		if w.Header().Get("Cache-Control") != "no-store" || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
+			t.Errorf("missing response headers: %v", w.Header())
+		}
+		if tc.status != 200 {
+			_ = errorCode(t, w)
+		} else if !strings.Contains(w.Body.String(), `"version":"test"`) {
+			t.Errorf("missing version: %s", w.Body.String())
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("health or unsupported route contacted upstream")
+	}
+}
+
+func TestBodyLimits(t *testing.T) {
+	var calls atomic.Int32
+	body := requestBody(t)
+	s, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, validResponse)
+	}, func(c *config.Config) { c.MaxRequestBytes = int64(len(body)) })
+	for _, chunked := range []bool{false, true} {
+		for _, extra := range []string{"", " "} {
+			r := auditRequest(body+extra, adapterSecret)
+			if chunked {
+				r.ContentLength = -1
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			want := 200
+			if extra != "" {
+				want = 413
+			}
+			if w.Code != want {
+				t.Errorf("chunked=%v extra=%q got %d: %s", chunked, extra, w.Code, w.Body.String())
+			}
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("wrong upstream call count: %d", calls.Load())
+	}
+}
+
+func TestConcurrencyRejectsImmediatelyAndRecovers(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	s, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		_, _ = io.WriteString(w, validResponse)
+	}, func(c *config.Config) { c.MaxConcurrentRequests = 1 })
+	body := requestBody(t)
+	first := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { s.ServeHTTP(first, auditRequest(body, adapterSecret)); close(done) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("upstream did not start")
+	}
+	second := httptest.NewRecorder()
+	s.ServeHTTP(second, auditRequest(body, adapterSecret))
+	if second.Code != 503 || errorCode(t, second) != "concurrency_limit" {
+		t.Errorf("did not reject full capacity: %d %s", second.Code, second.Body.String())
+	}
+	health := httptest.NewRecorder()
+	s.ServeHTTP(health, httptest.NewRequest("GET", "/healthz", nil))
+	if health.Code != 200 {
+		t.Error("healthcheck blocked by audit capacity")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request stuck")
+	}
+	if first.Code != 200 {
+		t.Errorf("first request: %d %s", first.Code, first.Body.String())
+	}
+	third := httptest.NewRecorder()
+	s.ServeHTTP(third, auditRequest(body, adapterSecret))
+	if third.Code != 200 || calls.Load() != 2 {
+		t.Errorf("slot not returned: %d calls=%d", third.Code, calls.Load())
+	}
+}
+
+func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   int
+	}{
+		{"auth", 401, auditText + openAISecret + adapterSecret, 502},
+		{"permission", 403, auditText, 502},
+		{"limited", 429, auditText, 429},
+		{"server", 500, auditText, 502},
+		{"malformed", 200, "invalid " + auditText, 502},
+		{"missing answer", 200, `{"model":"m","answers":[{"type":"predicate","name":"custom","probability":0}]}`, 502},
+		{"refused", 200, `{"model":"m","answers":[{"type":"refusal","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 502},
+		{"missing probability", 200, `{"model":"m","answers":[{"type":"predicate","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, logs := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}, nil)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, auditRequest(requestBody(t), adapterSecret))
+			if w.Code != tc.want {
+				t.Fatalf("got %d: %s", w.Code, w.Body.String())
+			}
+			_ = errorCode(t, w)
+			if strings.Contains(w.Body.String(), `"answers"`) {
+				t.Error("returned partial audit results")
+			}
+			if tc.want == 429 && w.Header().Get("Retry-After") != "3" {
+				t.Error("lost Retry-After")
+			}
+			for _, secret := range []string{auditText, auditRule, openAISecret, adapterSecret} {
+				if strings.Contains(logs.String(), secret) || strings.Contains(w.Body.String(), secret) {
+					t.Error("sensitive error body leaked")
+				}
+			}
+		})
+	}
+}

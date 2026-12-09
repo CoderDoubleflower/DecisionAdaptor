@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.26.x", "1.27.x"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Check formatting
+        shell: bash
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
+      - run: go test ./...
+      - run: go test -race ./...
+      - run: go vet ./...
+
+  container:
+    name: Container build and health
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: decisionadaptor:ci
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+      - name: Check Compose and run hardened container
+        shell: bash
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker run -d --name decisions-adapter-ci --read-only \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -e OPENAI_API_KEY=ci-upstream-placeholder \
+            -e ADAPTER_API_KEY=ci-local-placeholder \
+            decisionadaptor:ci
+          ready=false
+          for attempt in $(seq 1 20); do
+            if docker exec decisions-adapter-ci /adapter healthcheck; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = true
+          test "$(docker inspect --format '{{.Config.User}}' decisions-adapter-ci)" = "65532:65532"
+          size="$(docker image inspect --format '{{.Size}}' decisionadaptor:ci)"
+          printf 'amd64 image size: %s bytes\n' "$size" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Cleanup
+        if: always()
+        run: docker rm -f decisions-adapter-ci || true
+      - name: Build arm64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}

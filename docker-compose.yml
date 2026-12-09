@@ -1,0 +1,33 @@
+services:
+  decisions-adapter:
+    image: ${ADAPTER_IMAGE:-decisionadaptor:local}
+    build:
+      context: .
+      args:
+        VERSION: ${ADAPTER_VERSION:-0.1.0-dev}
+        COMMIT: ${ADAPTER_COMMIT:-unknown}
+        BUILD_TIME: ${ADAPTER_BUILD_TIME:-unknown}
+    container_name: decisions-adapter
+    restart: unless-stopped
+    env_file:
+      - .env
+    expose:
+      - "8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    networks:
+      - sub2api
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  sub2api:
+    external: true
+    name: ${SUB2API_NETWORK:?Please configure SUB2API_NETWORK in .env}

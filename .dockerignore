@@ -1,0 +1,16 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+bin
+dist
+adapter
+coverage.out
+coverage.html
+*.test
+*.log
+docs
+README.md
+CHANGELOG.md
+docker-compose.yml
