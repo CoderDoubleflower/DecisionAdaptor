@@ -40,7 +40,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ADAPTER_TEST_BINARY: ${{ runner.temp }}/decision-adaptor-browser
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -49,7 +48,7 @@ jobs:
           go-version: "1.27.x"
           cache: false
       - name: Build real adapter for browser acceptance
-        run: go build -trimpath -ldflags="-X main.version=ci-browser" -o "$ADAPTER_TEST_BINARY" ./cmd/adapter
+        run: go build -trimpath -ldflags="-X main.version=ci-browser" -o "$RUNNER_TEMP/decision-adaptor-browser" ./cmd/adapter
       - name: Install isolated browser test dependencies
         run: |
           python3 -m venv .venv-browser
@@ -59,12 +58,12 @@ jobs:
       - name: Check local upstream and reverse-proxy fixture
         run: |
           .venv-browser/bin/python .github/scripts/admin_fixture.py \
-            --binary "$ADAPTER_TEST_BINARY" --port 0 --self-test \
+            --binary "$RUNNER_TEMP/decision-adaptor-browser" --port 0 --self-test \
             --artifacts artifacts/admin-ui/fixture-self-test
       - name: Exercise management page, iframe, keyboard and responsive themes
         run: |
           .venv-browser/bin/python .github/scripts/admin_browser_test.py \
-            --binary "$ADAPTER_TEST_BINARY" --artifacts artifacts/admin-ui
+            --binary "$RUNNER_TEMP/decision-adaptor-browser" --artifacts artifacts/admin-ui
       - name: Upload screenshots and browser diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
