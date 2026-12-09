@@ -90,6 +90,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,[t
   outline:3px solid var(--focus);
   outline-offset:3px;
 }
+#main-content:focus {
+  outline:none;
+}
 input,select {
   min-height:44px;
   color:var(--text);
