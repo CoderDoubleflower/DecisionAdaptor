@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -44,12 +45,14 @@ type Config struct {
 	ListenAddr    string
 	OpenAIBaseURL string
 	// OpenAIAPIKey preserves the legacy single-key setting. OpenAIAPIKeys is
-	// the canonical, nonempty pool after Load, including single-key configs.
+	// the canonical initial pool after Load; persistent mode may start empty.
 	OpenAIAPIKey          string
 	OpenAIAPIKeys         []string
 	OpenAIKeyCooldown     time.Duration
 	OpenAIModel           string
 	AdapterAPIKey         string
+	AdminAPIKey           string
+	DataDir               string
 	Timeout               time.Duration
 	MaxRequestBytes       int64
 	MaxResponseBytes      int64
@@ -87,17 +90,41 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	cfg.OpenAIAPIKey = getenv("OPENAI_API_KEY")
-	cfg.OpenAIAPIKeys, err = loadOpenAIKeys(cfg.OpenAIAPIKey, getenv("OPENAI_API_KEYS"))
-	if err != nil {
-		return Config{}, err
+	cfg.AdminAPIKey = getenv("ADMIN_API_KEY")
+	cfg.DataDir = getenv("DATA_DIR")
+	if cfg.AdminAPIKey != "" {
+		if len(cfg.AdminAPIKey) < 32 || !printableToken(cfg.AdminAPIKey, 4096) {
+			return Config{}, fmt.Errorf("ADMIN_API_KEY must be a printable ASCII token of 32 to 4096 bytes without whitespace")
+		}
+		cfg.DataDir = value("DATA_DIR", "/data")
+	}
+	if cfg.DataDir != "" {
+		if !filepath.IsAbs(cfg.DataDir) || hasSpaceOrControl(cfg.DataDir) || filepath.Clean(cfg.DataDir) == string(filepath.Separator) {
+			return Config{}, fmt.Errorf("DATA_DIR must be an absolute directory path other than the filesystem root, without whitespace or control characters")
+		}
+		cfg.DataDir = filepath.Clean(cfg.DataDir)
+	}
+	// Management mode can start with an empty pool so the first key can be
+	// added in the UI. Environment keys are only seeds for a new state file.
+	if (cfg.AdminAPIKey == "" && cfg.DataDir == "") || cfg.OpenAIAPIKey != "" || getenv("OPENAI_API_KEYS") != "" {
+		cfg.OpenAIAPIKeys, err = loadOpenAIKeys(cfg.OpenAIAPIKey, getenv("OPENAI_API_KEYS"))
+		if err != nil {
+			return Config{}, err
+		}
 	}
 	cfg.AdapterAPIKey = getenv("ADAPTER_API_KEY")
 	if err := validateKey("ADAPTER_API_KEY", cfg.AdapterAPIKey); err != nil {
 		return Config{}, err
 	}
+	if cfg.AdminAPIKey != "" && cfg.AdminAPIKey == cfg.AdapterAPIKey {
+		return Config{}, fmt.Errorf("ADMIN_API_KEY and ADAPTER_API_KEY must be different")
+	}
 	for _, key := range cfg.OpenAIAPIKeys {
 		if key == cfg.AdapterAPIKey {
 			return Config{}, fmt.Errorf("OPENAI_API_KEY or any OPENAI_API_KEYS entry must be different from ADAPTER_API_KEY")
+		}
+		if key == cfg.AdminAPIKey {
+			return Config{}, fmt.Errorf("ADMIN_API_KEY must be different from all upstream keys")
 		}
 	}
 	cooldownMS, err := boundedInt("OPENAI_KEY_COOLDOWN_MS", value("OPENAI_KEY_COOLDOWN_MS", "60000"), 1000, 3600000)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/bridge"
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/config"
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/keyring"
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/upstream"
 )
 
@@ -26,22 +27,29 @@ type BuildInfo struct {
 }
 
 type Server struct {
-	cfg      config.Config
-	upstream *upstream.Client
-	logger   *slog.Logger
-	build    BuildInfo
-	keyHash  [sha256.Size]byte
-	slots    chan struct{}
+	cfg       config.Config
+	upstream  *upstream.Client
+	logger    *slog.Logger
+	build     BuildInfo
+	keyHash   [sha256.Size]byte
+	adminHash [sha256.Size]byte
+	manager   *keyring.Manager
+	slots     chan struct{}
 }
 
 func New(cfg config.Config, client *upstream.Client, logger *slog.Logger, build BuildInfo) *Server {
 	return &Server{cfg: cfg, upstream: client, logger: logger, build: build,
-		keyHash: sha256.Sum256([]byte(cfg.AdapterAPIKey)), slots: make(chan struct{}, cfg.MaxConcurrentRequests)}
+		keyHash: sha256.Sum256([]byte(cfg.AdapterAPIKey)), adminHash: sha256.Sum256([]byte(cfg.AdminAPIKey)),
+		manager: client.KeyManager(), slots: make(chan struct{}, cfg.MaxConcurrentRequests)}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+		s.admin(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/healthz":
 		if !allowMethod(w, r, http.MethodGet) {
@@ -70,6 +78,7 @@ func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 }
 
 type auditEvent struct {
+	authenticated bool
 	requestID     string
 	status        int
 	errorCode     string
@@ -83,7 +92,18 @@ type auditEvent struct {
 func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	event := auditEvent{status: http.StatusInternalServerError, errorCode: "internal_error"}
-	defer func() { s.logAudit(r, event, time.Since(start)) }()
+	defer func() {
+		duration := time.Since(start)
+		if event.authenticated {
+			s.manager.Record(keyring.Call{RequestID: event.requestID, At: start.UTC(), KeyID: event.upstream.KeyID,
+				Model: s.cfg.OpenAIModel, StatusCode: event.status, UpstreamStatusCode: event.upstream.StatusCode,
+				DurationMS: duration.Milliseconds(), UpstreamDurationMS: event.upstream.Duration.Milliseconds(),
+				InputTokens: event.inputTokens, OutputTokens: event.outputTokens,
+				CachedTokens: event.upstream.UsageDetails.CachedTokens, CacheWriteTokens: event.upstream.UsageDetails.CacheWriteTokens,
+				QuestionCount: event.questionCount, RequestBytes: event.requestBytes, ErrorCode: event.errorCode})
+		}
+		s.logAudit(r, event, duration)
+	}()
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		writeError(w, event.status, "server_error", event.errorCode, "Could not create a request identifier")
@@ -105,6 +125,7 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusUnauthorized, "authentication_error", "invalid_api_key", "A valid adapter API key is required")
 		return
 	}
+	event.authenticated = true
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()

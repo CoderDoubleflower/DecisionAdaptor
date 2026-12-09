@@ -44,10 +44,8 @@ func TestAvailabilityFailoverThroughHTTPWithoutRequestRetries(t *testing.T) {
 	cfg := testConfig(srv.URL)
 	cfg.OpenAIAPIKeys = keys
 	cfg.OpenAIKeyCooldown = 3 * time.Second
-	client := New(cfg)
-	defer client.CloseIdleConnections()
 	clock := newFakeClock()
-	client.keys.now = clock.Now
+	client := newClientWithClock(t, cfg, clock.Now)
 	call := func(wantHTTP int, keyID, keyState string) *Error {
 		t.Helper()
 		before := calls.Load()
@@ -148,9 +146,7 @@ func TestLateSuccessfulRequestCannotClearConcurrentKeyFailure(t *testing.T) {
 			cfg := testConfig(srv.URL)
 			cfg.OpenAIAPIKeys = []string{"secret-a", "secret-b"}
 			cfg.Timeout = 5 * time.Second
-			client := New(cfg)
-			defer client.CloseIdleConnections()
-			client.keys.now = newFakeClock().Now
+			client := newClientWithClock(t, cfg, newFakeClock().Now)
 			type outcome struct {
 				result *bridge.SystemOneResponse
 				meta   Metadata

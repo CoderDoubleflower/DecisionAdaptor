@@ -1,4 +1,4 @@
-package upstream
+package keyring_test
 
 import (
 	"net/http"
@@ -7,7 +7,51 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/keyring"
 )
+
+// These compatibility helpers exercise only Manager's public API. They retain
+// the original scheduler regression cases without a second implementation.
+type keyPool struct {
+	manager *keyring.Manager
+	leases  []keyring.Lease
+}
+
+type selectedKey struct {
+	index      int
+	id, secret string
+}
+
+func newKeyPool(keys []string, cooldown time.Duration, now func() time.Time) *keyPool {
+	m, err := keyring.Open(keyring.Options{InitialKeys: keys, Cooldown: cooldown, Now: now})
+	if err != nil {
+		panic("invalid test keyring configuration")
+	}
+	p := &keyPool{manager: m, leases: make([]keyring.Lease, len(keys))}
+	for i, key := range keys {
+		p.leases[i] = keyring.Lease{ID: "key_" + strconv.Itoa(i+1), Secret: key, Revision: 1}
+	}
+	return p
+}
+
+func (p *keyPool) selectKey() (selectedKey, string, bool) {
+	lease, retryAfter, ok := p.manager.Select()
+	if !ok {
+		return selectedKey{}, retryAfter, false
+	}
+	index, err := strconv.Atoi(lease.ID[len("key_"):])
+	if err != nil {
+		panic("unexpected test key ID")
+	}
+	return selectedKey{index: index - 1, id: lease.ID, secret: lease.Secret}, retryAfter, true
+}
+
+func (p *keyPool) observeStatus(index, status int, retryAfter string) {
+	p.manager.Observe(p.leases[index], status, retryAfter)
+}
+
+func (p *keyPool) state(index int) string { return p.manager.State(p.leases[index].ID) }
 
 type fakeClock struct {
 	mu sync.Mutex
@@ -70,7 +114,7 @@ func TestPoolKeepsHealthyActiveKeyAndFailsOverInOrder(t *testing.T) {
 	assertUnavailable(t, p, "1")
 	clock.Advance(500 * time.Millisecond)
 	assertSelection(t, p, 1)
-	if p.state(0) != "disabled" || p.state(1) != "ready" || p.state(2) != "disabled" {
+	if p.state(0) != "auth_failed" || p.state(1) != "ready" || p.state(2) != "auth_failed" {
 		t.Fatal("disabled keys recovered or cooled key did not recover")
 	}
 }
@@ -120,9 +164,13 @@ func TestRateLimitUsesFutureRetryAfterOrConfiguredFallback(t *testing.T) {
 		{"max_seconds", "4294967295", 4294967295 * time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := rateLimitDeadline(now, tt.header, fallback); !got.Equal(now.Add(tt.wait)) {
-				t.Fatalf("wrong cooldown deadline: got %v want %v", got, now.Add(tt.wait))
+			p := newKeyPool([]string{"a"}, fallback, func() time.Time { return now })
+			p.observeStatus(0, 429, tt.header)
+			seconds := tt.wait / time.Second
+			if tt.wait%time.Second != 0 {
+				seconds++
 			}
+			assertUnavailable(t, p, strconv.FormatInt(int64(seconds), 10))
 		})
 	}
 	clock := newFakeClock()
@@ -152,7 +200,7 @@ func TestPoolNeverShortensCooldownOrClearsFailureOnSuccess(t *testing.T) {
 	p.observeStatus(0, 429, "1200")
 	p.observeStatus(0, 200, "")
 	assertUnavailable(t, p, "")
-	if p.state(0) != "disabled" {
+	if p.state(0) != "auth_failed" {
 		t.Fatal("a later response cleared a permanent authentication failure")
 	}
 }
@@ -220,7 +268,7 @@ func TestPoolConcurrentUpdatesKeepLongestCooldownAndDisabledState(t *testing.T) 
 	}
 	wg.Wait()
 	assertUnavailable(t, p, "")
-	if p.state(0) != "disabled" {
+	if p.state(0) != "auth_failed" {
 		t.Fatal("concurrent status updates lost disabled state")
 	}
 }

@@ -72,22 +72,30 @@
 
 [重试逻辑](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2011-L2054)在 Sub2API 内根据 `RetryCount` 执行。适配器自身不重试，并不消除调用方产生的重试。
 
-## v0.2 上游 Key 可用性切换
+## v0.3 上游 Key 可用性切换与持久化
 
-本节记录适配器自身的选择策略，依据为 [配置加载](../internal/config/config.go)、[Key 状态及选择](../internal/upstream/key_pool.go)和[上游调用](../internal/upstream/client.go)。这些 Key 仅用于适配器到 OpenAI 的链路；Sub2API 仍然使用一个 `ADAPTER_API_KEY` 调用同一接口。
+本节记录适配器自身的选择策略，依据为 [配置加载](../internal/config/config.go)、[Key 管理与选择](../internal/keyring/manager.go)、[持久化实现](../internal/keyring/persistence.go)和[上游调用](../internal/upstream/client.go)。这些 Key 仅用于适配器到 OpenAI 的链路；Sub2API 仍然使用一个 `ADAPTER_API_KEY` 调用同一接口。
 
-配置接受 `OPENAI_API_KEY` 单 Key，或者 `OPENAI_API_KEYS` JSON 数组，二者只能有一个非空。数组含 1–128 个不同的 Key；任一上游 Key 与本地 `ADAPTER_API_KEY` 相同均启动失败。
+首次导入接受 `OPENAI_API_KEY` 单 Key，或者 `OPENAI_API_KEYS` JSON 数组，二者不能同时非空。非空数组含 1–128 个不同的 Key；任一上游 Key 与本地 `ADAPTER_API_KEY` 或 `ADMIN_API_KEY` 相同均被拒绝。`DATA_DIR` 非空时可以从空池启动，随后通过管理页面添加；`DATA_DIR` 和 `ADMIN_API_KEY` 都为空的内存模式仍要求配置上游 Key。
 
-选择策略是持续使用当前可用 Key。只有当前 Key 不可用时，后续请求才从当前位置按配置顺序循环查找，跳过冷却及禁用项。已恢复的早期 Key 不抢占健康的当前 Key，因此没有按请求均摊或平均分流的承诺。
+环境变量只在状态文件不存在时导入；文件已存在即采用保存列表，包括主动清空后的空列表。配置读取仍会校验非空种子变量的格式，建议在确认导入后将它们留空，不维护第二份列表。关闭 `ADMIN_API_KEY` 不关闭非空 `DATA_DIR` 的持久化，也不会将池切回环境变量。
+
+选择策略是持续使用当前可用 Key。只有当前 Key 不可用时，后续请求才从当前位置按列表顺序循环查找，跳过冷却、认证失败及手动停用项；新增 Key 追加到列表，删除会移出列表。已恢复的早期 Key 不抢占健康的当前 Key，因此没有按请求均摊或平均分流的承诺。在线变更不会取消已经发送的请求，旧请求完成也不会撤销后续的管理变更。
 
 | 上游状态 | 本项目的 Key 状态更新 |
 |---|---|
-| 401 | 禁用至进程重启 |
+| 401 | 标记 `auth_failed`，直到进程重启或管理员显式重新启用 |
 | 403 | 冷却 10 分钟 |
 | 429 | 有效未来 `Retry-After` 优先；否则按 `OPENAI_KEY_COOLDOWN_MS` 冷却，默认 60000 毫秒，配置范围 1000–3600000 毫秒 |
 | 网络错误、超时、5xx 等其他失败 | 不禁用或冷却 Key |
 
-每个审计请求最多一次上游 HTTP 调用；失败请求直接返回错误，不在同一请求内换 Key 再调用。全池不可用时返回 503 `upstream_keys_unavailable`，有冷却项则按最早恢复时间返回 `Retry-After` 秒数；全因 401 禁用时没有该响应头。状态仅保存在内存中，重启会清除状态。日志使用配置序号 `key_1`、`key_2`，不输出密钥或密钥末尾。
+每个审计请求最多一次上游 HTTP 调用；失败请求直接返回错误，不在同一请求内换 Key 再调用。空池或全池不可用时返回 503 `upstream_keys_unavailable`，有仍可启用的冷却项则按最早恢复时间返回 `Retry-After` 秒数；空池、全部手动停用或全因 401 失效时没有恢复时间。
+
+Key 列表、名称及手动 enabled 状态会持久化，删除后的 Key 不会因重启重新出现。401 故障与 403/429 冷却只在内存中保存，重启会清除；显式启用也清除对应运行时状态。日志与管理接口使用持久化稳定 ID `key_1`、`key_2`，不输出密钥或密钥末尾。
+
+状态文件包含真实上游 Key，目录要求 `0700`、文件及锁为 `0600`，没有应用层密钥加密。CRUD 使用同目录临时文件、同步和原子重命名后更新内存；替换前失败不提交候选状态。重命名后目录同步失败则保留已提交结果并标记 `state_durability_uncertain`，避免内存和文件不一致。累计统计和有限调用元数据每 5 秒批量保存，关闭时最终保存；崩溃可能丢失最后几秒统计。对应行为见 [管理器测试](../internal/keyring/manager_test.go)。
+
+累计总量和 Key 统计不因短期记录裁剪而归零；最近记录最多 500 条且不超过 7 天，小时汇总最多 168 项。元数据只含请求 ID、时间、Key ID、模型、状态、耗时、Token、问题数、请求字节数及固定错误代码，不含文本、规则正文、响应正文、IP 或真实 Key。[响应类型](../internal/keyring/types.go)
 
 [OpenAI 官方限额文档](https://developers.openai.com/api/docs/guides/rate-limits#how-do-these-rate-limits-work)说明限额按组织与项目层级执行。因此，同一组织/项目创建多个 Key 不会按 Key 数倍增其共享额度。[响应头说明](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers)将 `Retry-After` 用于临时限流等等待指引；本项目遵循有效未来值，允许其长于默认冷却。对于无有效未来值的 429，本项目采用固定可配置回退冷却；它不通过读取错误正文区分临时限流与额度不足，因此恢复 Key 可用状态不代表真实额度或权限已经恢复。
 
@@ -105,12 +113,38 @@ Sub2API 的参考 TypeSafe 客户端返回状态码但不解析 `Retry-After`；
 
 本项目只参考其中 System One 与 Decisions 的字段映射，用 Go 独立实现。与通用桥接器相比：
 
-- v0.2 的协议转换范围仍是 Sub2API 使用的文本 `noul` 类型，不支持 choice/score 或 criteria 扩展。
+- v0.3 的协议转换范围仍是 Sub2API 使用的文本 `noul` 类型，不支持 choice/score 或 criteria 扩展。
 - 按 `answer.name` 匹配，不依赖上游数组顺序。
 - 任何缺失、重复、未知、拒绝或非法概率导致整次失败。
-- 只在上游调用层增加 API Key 可用性选择，不引入通用网关、数据库、Redis、模型调度、费用统计或模型重写。
+- 管理页面和本地 JSON 存储仅管理 Key 与调用元数据，不引入通用网关、数据库、Redis、模型调度、金额计费或模型重写。
 
 原项目 MIT 版权和许可全文已保留在 [第三方声明](../THIRD_PARTY_NOTICES.md)。
+
+## Sub2API 自定义页面与管理认证
+
+### iframe、完整 URL 与主题
+
+[`CustomPageView.vue` 的 URL 模式](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L96-L121)将目标嵌入 iframe，并提供使用同一目标 URL 的外部打开按钮；iframe 没有 `sandbox` 属性。
+
+[`buildEmbeddedUrl`](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/utils/embedded-url.ts#L16-L45)用 `new URL(baseUrl)` 创建地址，自动设置 `token`、`user_id`、`theme`、`lang`、`ui_mode=embedded`、`src_host`、`src_url`。URL 模式的自定义菜单不因 admin/user 可见性而改变这套逻辑；Markdown 模式走另一条渲染路径。builder 没有为相对路径提供 base，视图又[只接受 HTTP(S) 前缀](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L235-L259)，所以菜单必须配置完整 URL。
+
+父页面[监听根元素 class](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L424-L434)，根据 dark class 更新 `theme`，从而改变 iframe URL；该路径没有 `postMessage` 主题通知。适配器只读取 `theme=light|dark`，不依赖父页面 CSS 或脚本。
+
+Sub2API 的 [CSP 中间件](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/server/middleware/security_headers.go#L52-L58)包含 `frame-src 'self'`，[自定义菜单来源收集](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/setting_public.go#L784-L834)还会加入所有菜单 HTTP(S) origin。适配器自身通过 `frame-ancestors 'self'` 和 `SAMEORIGIN` 限制嵌入来源；因此当前推荐同域 Caddy 子路径。
+
+### 菜单可见性与后端认证是两层边界
+
+设置页[支持 `visibility=admin`](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/admin/SettingsView.vue#L6834-L6877)，公开设置[过滤管理员菜单](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/handler/dto/settings.go#L610-L619)。但是自定义页[路由本身](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/router/index.ts#L411-L420)为 `requiresAuth:true`、`requiresAdmin:false`，且这些 UI 规则不能保护适配器的直接 URL。
+
+本项目选择独立 `ADMIN_API_KEY`，所有管理 API 都通过 Authorization Bearer 验证；不接受 URL token，不信任 `user_id`，不调用 Sub2API 用户接口。Sub2API 自动添加的参数会在 HTML 返回前通过 303 清理，前端再次删除不需要的 query/hash。凭据成功验证后仅保存在按路径隔离的当前标签页 `sessionStorage`，不可用时回退内存；退出或 401 清除。实现见 [服务端](../internal/server/admin.go) 和 [前端](../internal/server/web/app.js)。
+
+研究过的 Sub2API [`GET /api/v1/auth/me`](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/server/routes/auth.go#L250-L260)有 JWT 中间件，成功响应通过 [当前用户 handler](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/handler/auth_handler.go#L422-L456)返回 `{code:0,data:{id,role,status,...}}`。但它还执行[会话 IP/UA 绑定](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/server/middleware/session_binding.go#L55-L103)：启用时，服务器代浏览器重放 JWT 若导致指纹变化，可能撤销会话家族并返回 401。该功能[默认关闭](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/setting_features.go#L242-L250)，但不能假设用户一定保持默认。当前独立管理密钥方案不重放 Sub2API JWT，也不需要改动该安全设置。
+
+### Caddy 路径与日志
+
+推荐只匹配 `/decision-adaptor/admin` 和 `/decision-adaptor/admin/*`，通过 `uri strip_prefix /decision-adaptor` 转给内部 `/admin/`；不要把整个适配器监听端口代理到公网。相对资源和重定向保留外部前缀。语法依据为 Caddy 官方 [handle](https://caddyserver.com/docs/caddyfile/directives/handle) 和 [uri](https://caddyserver.com/docs/caddyfile/directives/uri)。
+
+因为 Sub2API 的 token 在第一次请求中已经经过反向代理，服务端跳转和前端地址清理不能删除此前的访问日志。示例使用 `log_skip @decision_admin` 跳过该路径访问日志；[官方 log_skip 文档](https://caddyserver.com/docs/caddyfile/directives/log_skip)明确该指令在 2.8.0 前名为 `skip_log`。现有 Caddyfile 应局部合并并验证，保留其他站点与路径配置。
 
 ## 构建来源
 
@@ -120,4 +154,4 @@ GitHub Actions 使用已核验官方仓库版本的完整提交 SHA；相应主�
 
 ## 验证边界
 
-自动化测试只使用模拟上游。真实 OpenAI 请求、真实 Sub2API 部署以及生产阈值校准需要部署者完成。CI 的存在不代表任何一次 CI 已经成功，镜像体积和构建结果应以对应提交的实际 Actions 运行记录为准。
+自动化测试只使用模拟上游。真实 OpenAI 请求、真实 Sub2API 部署、用户 Caddy 配置及生产阈值校准需要部署者完成；源码协议核验不能替代这些联调。浏览器界面测试和后端模拟测试也不代表真实上游账号可用。CI 的存在不代表任何一次 CI 已经成功，镜像体积和构建结果应以对应提交的实际 Actions 运行记录为准。

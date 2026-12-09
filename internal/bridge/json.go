@@ -11,6 +11,10 @@ import (
 
 var errJSON = errors.New("invalid JSON document")
 
+// ValidateJSONDocument rejects duplicate members, invalid Unicode, trailing
+// documents, and excessive nesting before a protocol-specific decode.
+func ValidateJSONDocument(data []byte) error { return validateJSON(data) }
+
 // validateJSON rejects ambiguous documents before encoding/json can replace
 // duplicate members or invalid Unicode. The supported wire structures are
 // shallow; the nesting bound also limits work for unsupported extra fields.

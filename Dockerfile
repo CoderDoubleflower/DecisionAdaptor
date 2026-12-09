@@ -6,7 +6,7 @@ WORKDIR /src
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=0.2.0-dev
+ARG VERSION=0.3.0-dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 
@@ -14,13 +14,14 @@ ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
-RUN test -s /etc/ssl/certs/ca-certificates.crt && \
+RUN mkdir -p /out/data && chmod 0700 /out/data && \
+    test -s /etc/ssl/certs/ca-certificates.crt && \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
       -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}" \
       -o /out/adapter ./cmd/adapter
 
 FROM scratch
-ARG VERSION=0.2.0-dev
+ARG VERSION=0.3.0-dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 LABEL org.opencontainers.image.title="DecisionAdaptor" \
@@ -32,6 +33,7 @@ LABEL org.opencontainers.image.title="DecisionAdaptor" \
       org.opencontainers.image.created=$BUILD_TIME
 COPY --from=build /out/adapter /adapter
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build --chown=65532:65532 /out/data /data
 COPY LICENSE THIRD_PARTY_NOTICES.md /licenses/
 USER 65532:65532
 EXPOSE 8080

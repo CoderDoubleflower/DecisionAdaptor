@@ -1,12 +1,17 @@
 services:
   decisions-adapter:
-    image: ${ADAPTER_IMAGE:-ghcr.io/coderdoubleflower/decisionadaptor:0.2.0}
+    image: ${ADAPTER_IMAGE:-ghcr.io/coderdoubleflower/decisionadaptor:0.3.0}
     container_name: decisions-adapter
     restart: unless-stopped
     env_file:
       - .env
     expose:
       - "8080"
+    # Host Caddy can reach the management page through this loopback-only port.
+    ports:
+      - "127.0.0.1:${ADAPTER_ADMIN_PORT:-18080}:8080"
+    volumes:
+      - adapter-data:/data
     read_only: true
     cap_drop:
       - ALL
@@ -25,3 +30,6 @@ networks:
   sub2api:
     external: true
     name: ${SUB2API_NETWORK:?Please configure SUB2API_NETWORK in .env}
+
+volumes:
+  adapter-data:

@@ -35,8 +35,47 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
 
+  browser:
+    name: Management UI in Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ADAPTER_TEST_BINARY: ${{ runner.temp }}/decision-adaptor-browser
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+      - name: Build real adapter for browser acceptance
+        run: go build -trimpath -ldflags="-X main.version=ci-browser" -o "$ADAPTER_TEST_BINARY" ./cmd/adapter
+      - name: Install isolated browser test dependencies
+        run: |
+          python3 -m venv .venv-browser
+          .venv-browser/bin/python -m pip install playwright==1.62.0
+          .venv-browser/bin/python -m playwright install --with-deps --only-shell chromium
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - name: Check local upstream and reverse-proxy fixture
+        run: |
+          .venv-browser/bin/python .github/scripts/admin_fixture.py \
+            --binary "$ADAPTER_TEST_BINARY" --port 0 --self-test \
+            --artifacts artifacts/admin-ui/fixture-self-test
+      - name: Exercise management page, iframe, keyboard and responsive themes
+        run: |
+          .venv-browser/bin/python .github/scripts/admin_browser_test.py \
+            --binary "$ADAPTER_TEST_BINARY" --artifacts artifacts/admin-ui
+      - name: Upload screenshots and browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: admin-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/admin-ui/
+          retention-days: 14
+          if-no-files-found: warn
+
   container:
-    name: Container build and health
+    name: Container build, health and persistence
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -57,26 +96,48 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config --quiet
+          docker volume create decisions-adapter-ci-data
           docker run -d --name decisions-adapter-ci --read-only \
             --cap-drop ALL --security-opt no-new-privileges:true \
             -e 'OPENAI_API_KEYS=["ci-upstream-placeholder-1","ci-upstream-placeholder-2"]' \
+            -e OPENAI_BASE_URL=http://127.0.0.1:9/v1 \
             -e ADAPTER_API_KEY=ci-local-placeholder \
+            -e ADMIN_API_KEY=fixture-admin-only-000000000000000000000000 \
+            -e DATA_DIR=/data \
+            -v decisions-adapter-ci-data:/data \
             decisionadaptor:ci
-          ready=false
-          for attempt in $(seq 1 20); do
-            if docker exec decisions-adapter-ci /adapter healthcheck; then
-              ready=true
-              break
-            fi
-            sleep 1
-          done
-          test "$ready" = true
+          wait_for_health() {
+            for attempt in $(seq 1 20); do
+              if docker exec decisions-adapter-ci /adapter healthcheck; then
+                return 0
+              fi
+              sleep 1
+            done
+            docker logs decisions-adapter-ci
+            return 1
+          }
+          wait_for_health
           test "$(docker inspect --format '{{.Config.User}}' decisions-adapter-ci)" = "65532:65532"
+          container_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' decisions-adapter-ci)"
+          python3 .github/scripts/container_persistence_test.py \
+            --base-url "http://${container_ip}:8080" --phase prepare \
+            --state-file "$RUNNER_TEMP/decision-adaptor-container-state.json"
+          docker restart decisions-adapter-ci
+          wait_for_health
+          container_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' decisions-adapter-ci)"
+          python3 .github/scripts/container_persistence_test.py \
+            --base-url "http://${container_ip}:8080" --phase verify \
+            --state-file "$RUNNER_TEMP/decision-adaptor-container-state.json"
           size="$(docker image inspect --format '{{.Size}}' decisionadaptor:ci)"
           printf 'amd64 image size: %s bytes\n' "$size" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Show container diagnostics on failure
+        if: failure()
+        run: docker logs decisions-adapter-ci || true
       - name: Cleanup
         if: always()
-        run: docker rm -f decisions-adapter-ci || true
+        run: |
+          docker rm -f decisions-adapter-ci || true
+          docker volume rm decisions-adapter-ci-data || true
       - name: Build arm64 image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:

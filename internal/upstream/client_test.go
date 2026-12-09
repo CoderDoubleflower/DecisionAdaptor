@@ -383,13 +383,16 @@ func TestHTTP2WithExplicitTestCertificateTrust(t *testing.T) {
 }
 
 func TestRequestIDSanitization(t *testing.T) {
+	cfg := testConfig("https://unused.example")
+	client := New(cfg)
+	defer client.CloseIdleConnections()
 	for _, tt := range []struct{ input, want string }{
 		{"req-abc_123.4", "req-abc_123.4"},
 		{"", ""}, {"private text", ""}, {"req\nforged", ""},
 		{strings.Repeat("a", 129), ""},
 		{"req-test-upstream-secret", ""}, {"req-test-adapter-secret", ""},
 	} {
-		if got := safeRequestID(tt.input, "test-upstream-secret", "test-adapter-secret"); got != tt.want {
+		if got := client.KeyManager().SanitizeRequestID(tt.input, cfg.AdapterAPIKey); got != tt.want {
 			t.Error("unsafe request ID handling")
 		}
 	}

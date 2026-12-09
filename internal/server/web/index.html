@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>审核管理 · DecisionAdaptor</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a id="skip-link" class="skip-link" href="#login-view">跳转到主要内容</a>
+  <main id="login-view" class="login-view" tabindex="-1">
+    <section class="login-card" aria-labelledby="login-title">
+      <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3 4.5 6v5.5c0 4.4 3.1 7.5 7.5 9.5 4.4-2 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></svg></div>
+      <p class="eyebrow">DecisionAdaptor</p>
+      <h1 id="login-title">审核管理</h1>
+      <p class="muted login-intro">查看调用情况，管理 OpenAI 密钥。</p>
+      <form id="login-form">
+        <label for="admin-key">管理密钥</label>
+        <input id="admin-key" name="admin-key" type="password" autocomplete="current-password" spellcheck="false" required aria-describedby="login-help" placeholder="输入 ADMIN_API_KEY">
+        <p id="login-help" class="field-help">使用适配器的 ADMIN_API_KEY。此处不使用 Sub2API 登录令牌或 OpenAI 密钥。</p>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button id="login-submit" class="button button-primary button-wide" type="submit">进入管理</button>
+      </form>
+      <p class="login-footnote">管理密钥仅保留在当前标签页，退出后清除。</p>
+    </section>
+  </main>
+
+  <div id="dashboard-view" class="dashboard" hidden>
+    <header class="page-header">
+      <div class="heading-group">
+        <div class="heading-line"><h1>审核管理</h1><span class="product-label">DecisionAdaptor <span id="version-label"></span></span></div>
+        <p class="muted header-description">调用概览与上游密钥管理 <span class="separator">·</span> <span id="model-label">—</span></p>
+      </div>
+      <div class="header-actions">
+        <button id="refresh-button" class="button button-secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 11.6-2L20 8M4 16l2.4 3A7 7 0 0 0 18 17"/></svg><span>刷新</span></button>
+        <button id="logout-button" class="button button-quiet" type="button">退出</button>
+      </div>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <div class="status-toolbar">
+        <div class="update-status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="update-label">正在读取数据…</span></div>
+        <div class="refresh-controls"><span id="refresh-hint" class="muted">每 10 秒刷新</span><button id="auto-refresh-button" class="text-button" type="button" aria-pressed="false">暂停刷新</button></div>
+      </div>
+      <div id="network-banner" class="banner banner-warning" role="status" hidden></div>
+      <div id="persistence-banner" class="banner banner-warning" role="status" hidden></div>
+      <div id="notice-banner" class="banner banner-info" role="status" hidden></div>
+
+      <section class="metrics-grid" aria-label="累计调用概览">
+        <article class="metric-card"><p class="metric-label">累计请求</p><p id="metric-requests" class="metric-value">—</p><p id="metric-request-detail" class="metric-caption">正在加载</p></article>
+        <article class="metric-card"><p class="metric-label">成功率</p><p id="metric-success" class="metric-value">—</p><p class="metric-caption">按适配器返回结果统计</p></article>
+        <article class="metric-card"><p class="metric-label">平均耗时</p><p id="metric-duration" class="metric-value">—</p><p class="metric-caption">从收到请求到完成响应</p></article>
+        <article class="metric-card"><p class="metric-label">累计 Token</p><p id="metric-tokens" class="metric-value">—</p><p id="metric-token-detail" class="metric-caption">输入 — · 输出 —</p></article>
+      </section>
+
+      <section class="panel trend-panel" aria-labelledby="trend-title">
+        <div class="panel-heading"><div><h2 id="trend-title">最近 24 小时</h2><p id="trend-summary" class="section-caption">24 个小时分桶，含当前未结束小时 · 本地时间</p></div><div class="chart-legend"><span><i class="legend-dot legend-success" aria-hidden="true"></i>成功</span><span><i class="legend-dot legend-failure" aria-hidden="true"></i>失败</span></div></div>
+        <div id="trend-chart" class="trend-chart" role="img" aria-label="最近 24 小时调用趋势，正在加载"></div>
+        <p id="trend-empty" class="chart-empty" hidden>最近 24 小时尚无调用，收到审计请求后会显示趋势。</p>
+      </section>
+
+      <section class="panel" aria-labelledby="keys-title">
+        <div class="panel-heading key-heading"><div><h2 id="keys-title" tabindex="-1">OpenAI 密钥 <span id="key-count" class="count-badge">0</span></h2><p class="section-caption">当前密钥可用就持续使用，仅在不可用时按顺序切换。</p></div><button id="add-key-button" class="button button-primary" type="button"><span aria-hidden="true">＋</span>添加密钥</button></div>
+        <div class="key-table-head" aria-hidden="true"><span>密钥名称</span><span>状态</span><span>调用统计</span><span>最近调用</span><span>操作</span></div>
+        <div id="key-list" class="key-list"></div>
+        <div id="keys-empty" class="empty-state" hidden><div class="empty-mark" aria-hidden="true">＋</div><h3>还没有上游密钥</h3><p>添加 OpenAI 密钥后，适配器才能处理新的审计请求。</p><button id="empty-add-key-button" class="button button-secondary" type="button">添加第一把密钥</button></div>
+        <p class="panel-footnote">添加、启停和删除仅影响后续新请求，已经发出的请求仍可完成。此页面不会展示已保存的密钥内容。</p>
+      </section>
+
+      <section class="panel records-panel" aria-labelledby="records-title">
+        <div class="panel-heading records-heading"><div><h2 id="records-title" tabindex="-1">最近调用</h2><p id="retention-label" class="section-caption">仅保留调用元数据，不记录提示词或响应正文。</p></div><div class="record-filters"><div><label for="key-filter" class="sr-only">筛选密钥</label><select id="key-filter"><option value="">全部密钥</option></select></div><div><label for="result-filter" class="sr-only">筛选调用结果</label><select id="result-filter"><option value="">全部结果</option><option value="success">成功</option><option value="failure">失败</option></select></div></div></div>
+        <div class="records-table-wrap"><table class="records-table"><caption class="sr-only">最近调用记录，每页 20 条</caption><thead><tr><th scope="col">时间 / 请求 ID</th><th scope="col">密钥</th><th scope="col">结果</th><th scope="col">耗时</th><th scope="col">Token</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead><tbody id="records-body"></tbody></table></div>
+        <div id="records-empty" class="empty-state compact-empty" hidden><h3 id="records-empty-title">还没有调用记录</h3><p id="records-empty-message">审计请求完成后会出现在这里。</p></div>
+        <div class="pagination"><p id="page-label" class="muted">第 1 / 1 页 · 共 0 条</p><div class="pagination-actions"><button id="previous-page" class="button button-secondary button-small" type="button">上一页</button><button id="next-page" class="button button-secondary button-small" type="button">下一页</button></div></div>
+      </section>
+      <footer class="page-footer"><span id="storage-label">正在读取保存状态…</span><span>健康检查仅表示进程运行，不代表上游可用。</span></footer>
+    </main>
+  </div>
+
+  <dialog id="key-dialog" class="dialog" aria-labelledby="key-dialog-title" aria-describedby="key-dialog-description">
+    <form id="key-form" novalidate>
+      <div class="dialog-heading"><h2 id="key-dialog-title">添加密钥</h2><button id="key-dialog-close" class="icon-button" type="button" aria-label="关闭对话框">×</button></div>
+      <p id="key-dialog-description" class="dialog-description"></p>
+      <div id="key-name-field" class="field"><label for="key-name">名称</label><input id="key-name" name="key-name" type="text" maxlength="160" autocomplete="off" placeholder="例如：审核项目 A" required><p class="field-help">最多 80 个字符，用于识别用途，请勿填写密钥内容。</p></div>
+      <div id="key-secret-field" class="field"><label for="key-secret">OpenAI 密钥</label><input id="key-secret" name="key-secret" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-…" required><p class="field-help">保存后无法查看原文。请保留自己的安全备份。</p></div>
+      <div id="delete-warning" class="delete-warning" hidden></div>
+      <p id="key-form-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="key-dialog-cancel" class="button button-secondary" type="button">取消</button><button id="key-dialog-submit" class="button button-primary" type="submit">添加密钥</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="detail-dialog" class="dialog detail-dialog" aria-labelledby="detail-dialog-title">
+    <div class="dialog-heading"><h2 id="detail-dialog-title">调用详情</h2><button id="detail-dialog-close" class="icon-button" type="button" aria-label="关闭调用详情">×</button></div>
+    <p class="dialog-description">仅展示调用元数据，不包含请求或响应正文。</p>
+    <dl id="call-details" class="detail-list"></dl>
+    <div class="dialog-actions"><button id="detail-dialog-done" class="button button-primary" type="button">关闭</button></div>
+  </dialog>
+  <div id="announcer" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>

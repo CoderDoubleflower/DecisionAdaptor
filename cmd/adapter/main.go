@@ -11,16 +11,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/config"
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/keyring"
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/server"
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/upstream"
 )
 
 var (
-	version   = "0.2.0-dev"
+	version   = "0.3.0-dev"
 	commit    = "unknown"
 	buildTime = "unknown"
 )
@@ -65,7 +67,22 @@ func run() int {
 		handler = slog.NewTextHandler(os.Stdout, options)
 	}
 	logger := slog.New(handler)
-	client := upstream.New(cfg)
+	statePath := ""
+	if cfg.DataDir != "" {
+		statePath = filepath.Join(cfg.DataDir, "state.json")
+	}
+	manager, err := keyring.Open(keyring.Options{Path: statePath, InitialKeys: cfg.OpenAIAPIKeys,
+		ForbiddenKeys: []string{cfg.AdapterAPIKey, cfg.AdminAPIKey}, Cooldown: cfg.OpenAIKeyCooldown})
+	if err != nil {
+		logger.Error("Could not initialize the key store; check data directory permissions and saved state", "error_code", "key_store_failed")
+		return 1
+	}
+	defer func() {
+		if err := manager.Close(); err != nil {
+			logger.Error("Could not save final usage statistics", "error_code", "key_store_flush_failed")
+		}
+	}()
+	client := upstream.NewWithManager(cfg, manager)
 	defer client.CloseIdleConnections()
 	srv := &http.Server{
 		Addr: cfg.ListenAddr, Handler: server.New(cfg, client, logger, info),
@@ -83,7 +100,7 @@ func run() int {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(listener) }()
 	logger.Info("Adapter started", "version", version, "commit", commit, "listen_addr", cfg.ListenAddr, "model", cfg.OpenAIModel,
-		"upstream_key_count", len(cfg.OpenAIAPIKeys), "upstream_key_selection", "availability")
+		"upstream_key_count", len(manager.Snapshot().Keys), "upstream_key_selection", "availability", "management_enabled", cfg.AdminAPIKey != "")
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {

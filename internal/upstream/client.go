@@ -15,6 +15,7 @@ import (
 
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/bridge"
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/config"
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/keyring"
 )
 
 // Error contains only fixed, public-safe messages. Never include the upstream
@@ -41,7 +42,7 @@ type Metadata struct {
 type Client struct {
 	httpClient       *http.Client
 	endpoint         string
-	keys             *keyPool
+	keys             *keyring.Manager
 	secrets          []string
 	maxResponseBytes int64
 }
@@ -52,8 +53,24 @@ func New(cfg config.Config) *Client {
 		// Preserve callers that construct the original single-key Config.
 		keys = []string{cfg.OpenAIAPIKey}
 	}
-	secrets := append([]string(nil), keys...)
-	secrets = append(secrets, cfg.AdapterAPIKey, cfg.OpenAIAPIKey)
+	forbidden := []string{cfg.AdapterAPIKey, cfg.AdminAPIKey}
+	manager, err := keyring.Open(keyring.Options{
+		InitialKeys: keys, ForbiddenKeys: forbidden, Cooldown: cfg.OpenAIKeyCooldown,
+	})
+	if err != nil {
+		// Config.Load validates production configurations. Keep this legacy
+		// constructor safe for a direct caller with invalid or empty settings:
+		// an empty in-memory pool returns 503 without sending credentials.
+		manager, _ = keyring.Open(keyring.Options{ForbiddenKeys: forbidden, Cooldown: cfg.OpenAIKeyCooldown})
+	}
+	return NewWithManager(cfg, manager)
+}
+
+// NewWithManager shares the exact key manager used by the administration API.
+// The caller opens and validates the persistent manager before serving HTTP.
+func NewWithManager(cfg config.Config, manager *keyring.Manager) *Client {
+	secrets := append([]string(nil), cfg.OpenAIAPIKeys...)
+	secrets = append(secrets, cfg.AdapterAPIKey, cfg.AdminAPIKey, cfg.OpenAIAPIKey)
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -78,13 +95,17 @@ func New(cfg config.Config) *Client {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		endpoint:         cfg.OpenAIBaseURL + "/decisions",
-		keys:             newKeyPool(keys, cfg.OpenAIKeyCooldown, time.Now),
+		keys:             manager,
 		secrets:          secrets,
 		maxResponseBytes: cfg.MaxResponseBytes,
 	}
 }
 
 func (c *Client) CloseIdleConnections() { c.httpClient.CloseIdleConnections() }
+
+// KeyManager returns the shared manager; no second scheduling state is kept in
+// the HTTP client. Administrative changes apply to subsequent selections.
+func (c *Client) KeyManager() *keyring.Manager { return c.keys }
 
 // Decide returns success only after the entire response has passed bridge
 // validation. It deliberately has no retry, cache, or partial-result path.
@@ -99,17 +120,22 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	if err != nil {
 		return nil, meta, newError(http.StatusInternalServerError, "upstream_configuration_error", "Could not create the upstream request")
 	}
-	key, retryAfter, available := c.keys.selectKey()
+	key, retryAfter, available := c.keys.Select()
 	if !available {
 		failure := newError(http.StatusServiceUnavailable, "upstream_keys_unavailable", "No upstream API key is currently available")
 		failure.RetryAfter = retryAfter
 		return nil, meta, failure
 	}
-	meta.KeyID = key.id
+	meta.KeyID = key.ID
 	// A concurrent failure can make this key unavailable while this request
 	// succeeds. Observe its latest state; success never clears that failure.
-	defer func() { meta.KeyState = c.keys.state(key.index) }()
-	req.Header.Set("Authorization", "Bearer "+key.secret)
+	defer func() {
+		meta.KeyState = c.keys.State(key.ID)
+		if meta.KeyState == "auth_failed" {
+			meta.KeyState = "disabled" // Preserve the existing audit-log vocabulary.
+		}
+	}()
+	req.Header.Set("Authorization", "Bearer "+key.Secret)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
@@ -118,8 +144,12 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	}
 	defer resp.Body.Close()
 	meta.StatusCode = resp.StatusCode
-	meta.RequestID = safeRequestID(resp.Header.Get("X-Request-ID"), c.secrets...)
-	c.keys.observeStatus(key.index, resp.StatusCode, resp.Header.Get("Retry-After"))
+	extraSecrets := make([]string, 0, len(c.secrets)+1)
+	extraSecrets = append(extraSecrets, c.secrets...)
+	// A key may have been removed while this HTTP request was in flight.
+	extraSecrets = append(extraSecrets, key.Secret)
+	meta.RequestID = c.keys.SanitizeRequestID(resp.Header.Get("X-Request-ID"), extraSecrets...)
+	c.keys.Observe(key, resp.StatusCode, resp.Header.Get("Retry-After"))
 	if resp.StatusCode != http.StatusOK {
 		// Do not read, return, or log an upstream error body. It can echo input.
 		switch {
@@ -198,21 +228,4 @@ func safeRetryAfter(value string) string {
 		return t.UTC().Format(http.TimeFormat)
 	}
 	return ""
-}
-
-func safeRequestID(value string, secrets ...string) string {
-	if len(value) == 0 || len(value) > 128 {
-		return ""
-	}
-	for _, secret := range secrets {
-		if secret != "" && strings.Contains(value, secret) {
-			return ""
-		}
-	}
-	for _, c := range value {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
-			return ""
-		}
-	}
-	return value
 }
