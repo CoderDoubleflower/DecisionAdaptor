@@ -322,7 +322,7 @@ func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
 		{"server", 500, auditText, 502},
 		{"malformed", 200, "invalid " + auditText, 502},
 		{"missing answer", 200, `{"model":"m","answers":[{"type":"predicate","name":"custom","probability":0}]}`, 502},
-		{"refused", 200, `{"model":"m","answers":[{"type":"refusal","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 502},
+		{"refused", 200, `{"model":"m","answers":[{"type":"refusal","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 400},
 		{"missing probability", 200, `{"model":"m","answers":[{"type":"predicate","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 502},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -349,6 +349,91 @@ func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRefusalIsRequestScopedAndRetainsPrivateAccounting(t *testing.T) {
+	var calls atomic.Int32
+	s, logs := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+openAISecret {
+			t.Error("a refusal must not rotate the upstream key")
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("X-Request-ID", "req_refused123")
+			_, _ = io.WriteString(w, `{"model":"m","answers":[
+				{"type":"refusal","name":"illicit/violent","refusal":"private-reason-must-not-leak"},
+				{"type":"predicate","name":"custom","probability":0.3}
+			],"usage":{"input_tokens":123,"output_tokens":4,"input_tokens_details":{"cached_tokens":11,"cache_write_tokens":7}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, strings.Replace(validResponse, `"probability":0`, `"probability":0,"refusal":""`, 1))
+	}, func(c *config.Config) {
+		c.OpenAIAPIKeys = []string{openAISecret, "unused-backup-key"}
+	})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, auditRequest(requestBody(t), adapterSecret))
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "upstream_refusal" || w.Header().Get("Retry-After") != "" || calls.Load() != 1 {
+		t.Fatalf("expected one non-retryable refusal, got %d %s", w.Code, w.Body)
+	}
+	for _, field := range []string{"answers", "usage", "diagnostics", "req_refused123", "illicit/violent"} {
+		if strings.Contains(w.Body.String(), field) {
+			t.Fatalf("returned partial scores or private metadata: %s", w.Body)
+		}
+	}
+	var line struct {
+		Status         int    `json:"status_code"`
+		UpstreamStatus int    `json:"upstream_status_code"`
+		UpstreamID     string `json:"upstream_request_id"`
+		UsageStatus    string `json:"usage_status"`
+		Input          int    `json:"input_tokens"`
+		Output         int    `json:"output_tokens"`
+		Cached         int    `json:"cached_tokens"`
+		Written        int    `json:"cache_write_tokens"`
+		Answered       int    `json:"answered_count"`
+		Refused        int    `json:"refusal_count"`
+		Diagnostics    []struct {
+			Category, Source string
+			Refused          bool
+		} `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(logs.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	if line.Status != 400 || line.UpstreamStatus != 200 || line.UpstreamID != "req_refused123" ||
+		line.Answered != 1 || line.Refused != 1 || line.UsageStatus != "reported" ||
+		line.Input != 123 || line.Output != 4 || line.Cached != 11 || line.Written != 7 ||
+		len(line.Diagnostics) != 1 || line.Diagnostics[0].Category != "illicit/violent" ||
+		line.Diagnostics[0].Source != "type" || !line.Diagnostics[0].Refused {
+		t.Fatalf("incomplete refusal log: %+v", line)
+	}
+	snap := s.manager.Snapshot()
+	if len(snap.Recent) != 1 || snap.ActiveKeyID != "key_1" || snap.Keys[0].Status != "ready" {
+		t.Fatal("refusal changed upstream key availability")
+	}
+	rec := snap.Recent[0]
+	if rec.UpstreamRequestID != line.UpstreamID || rec.ErrorCode != "upstream_refusal" ||
+		rec.AnsweredCount != 1 || rec.RefusalCount != 1 || len(rec.Diagnostics) != 1 ||
+		rec.InputTokens != 123 || rec.OutputTokens != 4 || rec.CachedTokens != 11 || rec.CacheWriteTokens != 7 {
+		t.Fatalf("management metadata lost: %+v", rec)
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"private-reason-must-not-leak", auditText, auditRule, openAISecret, adapterSecret} {
+		if strings.Contains(logs.String()+w.Body.String()+string(data), secret) {
+			t.Fatal("sensitive refusal content escaped")
+		}
+	}
+	// A subsequent, valid zero probability with an empty placeholder must
+	// succeed on the same key immediately, with no invented classifications.
+	next := httptest.NewRecorder()
+	s.ServeHTTP(next, auditRequest(requestBody(t), adapterSecret))
+	snap = s.manager.Snapshot()
+	if next.Code != http.StatusOK || !strings.Contains(next.Body.String(), `"noul":0`) ||
+		calls.Load() != 2 || snap.Totals.Requests != 2 || snap.Totals.Failures != 1 || snap.Totals.Successes != 1 ||
+		snap.Totals.InputTokens != 165 || snap.Totals.OutputTokens != 7 || snap.Keys[0].Stats.InputTokens != 165 {
+		t.Fatalf("next request or accounting failed: %s %+v", next.Body, snap.Totals)
 	}
 }
 

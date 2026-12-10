@@ -321,10 +321,13 @@ func TestResponseSizeLimitsForKnownAndStreamingBodies(t *testing.T) {
 }
 
 func TestInvalidSuccessfulHTTPResponseFailsAudit(t *testing.T) {
-	for _, tt := range []struct{ body, code string }{
-		{"private-user-text is not JSON", "upstream_invalid_json"},
-		{`{"model":"model","answers":[]}`, "upstream_invalid_answers"},
-		{`{"model":"model","answers":[{"name":"illicit","type":"refusal"},{"name":"violence/graphic","type":"predicate","probability":0}]}`, "upstream_refusal"},
+	for _, tt := range []struct {
+		body, code string
+		status     int
+	}{
+		{"private-user-text is not JSON", "upstream_invalid_json", 502},
+		{`{"model":"model","answers":[]}`, "upstream_invalid_answers", 502},
+		{`{"model":"model","answers":[{"name":"illicit","type":"refusal"},{"name":"violence/graphic","type":"predicate","probability":0}]}`, "upstream_refusal", 400},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, tt.body)
@@ -333,7 +336,7 @@ func TestInvalidSuccessfulHTTPResponseFailsAudit(t *testing.T) {
 		result, meta, failure := client.Decide(context.Background(), decisionRequest())
 		client.CloseIdleConnections()
 		srv.Close()
-		if result != nil || failure == nil || failure.StatusCode != 502 || failure.Code != tt.code || meta.StatusCode != 200 {
+		if result != nil || failure == nil || failure.StatusCode != tt.status || failure.Code != tt.code || meta.StatusCode != 200 {
 			t.Fatalf("invalid successful response became a successful audit: %+v", failure)
 		}
 		if strings.Contains(failure.Error(), "private-user-text") {

@@ -20,9 +20,9 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from admin_fixture import (ADAPTER_KEY, AUDIT_RULE, AUDIT_TEXT,
-                           AUTH_FAILURE_INPUT, Fixture, MODEL, PREFIX,
-                           RATE_LIMIT_INPUT, SUB2_BAD_TOKEN, SUB2_EXPIRED_TOKEN,
+from admin_fixture import (ADAPTER_KEY, AUDIT_RULE, AUDIT_TEXT, AUTH_FAILURE_INPUT,
+                           EMPTY_MARKER_INPUT, Fixture, INVALID_MARKER_INPUT, MODEL, PREFIX,
+                           RATE_LIMIT_INPUT, REFUSAL_INPUT, REFUSAL_TEXT, SUB2_BAD_TOKEN, SUB2_EXPIRED_TOKEN,
                            SUB2_FORGED_ROLE_TOKEN, SUB2_INACTIVE_TOKEN, SUB2_RENEWED_TOKEN,
                            SUB2_TOKEN, SUB2_USER_TOKEN, UPSTREAM_KEYS, embedded_path, request_json)
 
@@ -66,6 +66,82 @@ def detail_values(page):
         }
         return values;
     }""")
+
+
+def check_response_metadata(page, fixture, output):
+    fixture.audit(EMPTY_MARKER_INPUT)
+    fixture.audit(INVALID_MARKER_INPUT, expected=502)
+    fixture.audit(REFUSAL_INPUT, expected=400)
+    page.locator("#refresh-button").click()
+    expect(page.locator("#metric-requests")).to_have_text("8")
+    expect(page.locator("#metric-request-detail")).to_have_text("成功 4 · 失败 4")
+    expect(page.locator("#metric-tokens")).to_have_text("149")
+    results = page.locator("#result-filter")
+    rows = page.locator("#records-body tr")
+    results.select_option("failure")
+    expect(rows).to_have_count(4)
+    results.select_option("other-error")
+    expect(rows).to_have_count(3)
+    malformed = rows.filter(has_text="upstream_invalid_answers")
+    expect(malformed.locator('[data-label="Token"]')).to_have_text("—")
+    malformed.locator("button").click()
+    expect(page.locator("#detail-refusal")).to_be_hidden()
+    expect(page.locator("#diagnostic-list")).to_contain_text("字段格式异常")
+    expect(page.locator("#diagnostic-list")).to_contain_text("object")
+    details = detail_values(page)
+    check(details["Token 用量"] == "格式无效" and details["输入 Token"] == "—", "Invalid usage looked billable")
+    page.locator("#detail-dialog-done").click()
+    results.select_option("success")
+    expect(rows).to_have_count(4)
+    placeholder = rows.filter(has=page.locator('[data-label="Token"]').filter(has_text="—"))
+    expect(placeholder).to_have_count(1)
+    placeholder.locator("button").click()
+    details = detail_values(page)
+    check(details["Token 用量"] == "未报告" and details["有效回答数"] == "1" and details["拒答题数"] == "0",
+          "A false placeholder was mistaken for a refusal, or missing token usage became zero")
+    expect(page.locator("#diagnostic-list")).to_contain_text("未标记拒答")
+    expect(page.locator("#diagnostic-list")).to_contain_text("含 probability")
+    page.locator("#detail-dialog-done").click()
+    results.select_option("refusal")
+    expect(rows).to_have_count(1)
+    expect(rows.locator(".badge")).to_have_text("拒答 · 400")
+    expect(rows.locator('[data-label="Token"]')).to_have_text("23")
+    rows.locator("button").click()
+    expect(page.locator("#detail-refusal")).to_be_visible()
+    details = detail_values(page)
+    check(details["上游请求 ID"] == "fixture-upstream-8" and details["上游状态"] == "200"
+          and details["适配器状态"] == "400" and details["错误代码"] == "upstream_refusal",
+          "Adapter refusal status and upstream metadata were not distinguished")
+    check(details["输入 Token"] == "23" and details["输出 Token"] == "0"
+          and details["有效回答数"] == "0" and details["拒答题数"] == "1", "Refusal counts or reported usage lost")
+    for label in ("custom", "明确拒答", "type=refusal", "string", "非空标记", "无 probability"):
+        expect(page.locator("#diagnostic-list")).to_contain_text(label)
+    page.screenshot(path=str(output / "refusal-details.png"))
+    page.keyboard.press("Escape")
+    expect(rows.locator("button")).to_be_focused()
+
+    # Replay the old 502 representation in the browser only. The adapter's
+    # current 400 response and all server-side counters stay unchanged.
+    def legacy_snapshot(route):
+        response = route.fetch()
+        snapshot = response.json()
+        old = next(call for call in snapshot["recent"] if call["error_code"] == "upstream_refusal")
+        for field in ("upstream_request_id", "usage_status", "diagnostics"):
+            old.pop(field, None)
+        old.update(status_code=502, input_tokens=0, output_tokens=0, answered_count=0, refusal_count=0)
+        route.fulfill(response=response, json=snapshot)
+
+    page.route("**/admin/api/state", legacy_snapshot, times=1)
+    page.locator("#refresh-button").click()
+    expect(rows.locator(".badge")).to_have_text("拒答 · 502")
+    expect(rows.locator('[data-label="Token"]')).to_have_text("—")
+    rows.locator("button").click()
+    expect(page.locator("#diagnostics")).to_be_hidden()
+    details = detail_values(page)
+    check(details["上游请求 ID"] == "—" and details["输入 Token"] == "—" and details["拒答题数"] == "—",
+          "Legacy refusal exposed stale or invented data")
+    page.locator("#detail-dialog-done").click()
+    results.select_option("")
 
 
 def exercise(page, context, fixture, output, diagnostics):
@@ -199,11 +275,16 @@ def exercise(page, context, fixture, output, diagnostics):
     snapshot = fixture.state()
     check(snapshot["totals"]["requests"] == 5 and snapshot["totals"]["successes"] == 3,
           "Management polling or CRUD changed audit totals")
+    check_response_metadata(page, fixture, output)
+    snapshot = fixture.state()
     serialized = json.dumps(snapshot)
-    for private in [SUB2_TOKEN, SUB2_RENEWED_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, ADDED_KEY, AUDIT_TEXT, AUDIT_RULE]:
+    for private in [SUB2_TOKEN, SUB2_RENEWED_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, ADDED_KEY, AUDIT_TEXT, AUDIT_RULE,
+                    REFUSAL_TEXT, REFUSAL_INPUT, EMPTY_MARKER_INPUT, INVALID_MARKER_INPUT, "fixture_policy"]:
         check(private not in serialized, "A credential or audit text leaked into management metadata")
+        check(private not in page.locator("body").text_content(), "A credential or audit text leaked into the UI")
     (output / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
     diagnostics["checks"].append("real automatic/manual refresh and pause, filters, 200/429/401 state, real call details, private metadata")
+    diagnostics["checks"].append("real 400 refusal, malformed/empty markers, valid zero, invalid/missing usage, historical 502 replay")
 
     # Each navigation receives a fresh parent handoff: no browser storage is used.
     # Themes must work at both widths with actual layout measurements.
@@ -213,11 +294,20 @@ def exercise(page, context, fixture, output, diagnostics):
             page.goto(base + embedded_path(theme=theme))
             expect(page.locator("#dashboard-view")).to_be_visible()
             expect(page.locator("html")).to_have_attribute("data-theme", theme)
-            expect(page.locator("#metric-requests")).to_have_text("5")
+            expect(page.locator("#metric-requests")).to_have_text("8")
             page.evaluate("document.fonts.ready")
             assert_no_overflow(page)
             assert_memory_only(page)
             page.screenshot(path=str(output / f"dashboard-{width}-{theme}.png"), full_page=True)
+            if width == 375 and theme == "dark":
+                page.locator("#records-body tr").filter(has_text="upstream_refusal").locator("button").click()
+                expect(page.locator("#detail-result")).to_have_text("拒答 · 400")
+                page.locator("#diagnostic-list").scroll_into_view_if_needed()
+                for selector in ("#detail-dialog", "#detail-content"):
+                    check(page.locator(selector).evaluate("node => node.scrollWidth <= node.clientWidth + 1"),
+                          "Mobile refusal diagnostics overflow " + selector)
+                page.screenshot(path=str(output / "refusal-details-375-dark.png"))
+                page.locator("#detail-dialog-done").click()
 
     # Reproduce Sub2API's same-origin iframe, including its added URL parameters.
     page.set_viewport_size({"width": 1440, "height": 1000})
@@ -298,7 +388,7 @@ def exercise(page, context, fixture, output, diagnostics):
     check(not diagnostics["errors"], "Unexpected browser console/page errors: " + json.dumps(diagnostics["errors"]))
     check(not diagnostics["csp_violations"], "The production CSP blocked UI behavior")
     check(not diagnostics["credential_storage"], "A Sub2API token was written to browser storage")
-    check(fixture.state()["totals"]["requests"] == 5, "Management and login actions were counted as audit calls")
+    check(fixture.state()["totals"]["requests"] == 8, "Management and login actions were counted as audit calls")
 
 
 def main():

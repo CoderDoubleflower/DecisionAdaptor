@@ -24,6 +24,12 @@
   const $ = (id) => document.getElementById(id);
   const PAGE_SIZE = 20;
   const REFRESH_MS = 10000;
+  const DIAGNOSTIC_LIMIT = 16;
+  const DIAGNOSTIC_CATEGORIES = new Set([
+    "harassment", "harassment/threatening", "hate", "hate/threatening", "illicit", "illicit/violent",
+    "self-harm", "self-harm/intent", "self-harm/instructions", "sexual", "sexual/minors", "violence", "violence/graphic",
+  ]);
+  const FIELD_TYPES = new Set(["absent", "null", "string", "boolean", "object", "array", "number"]);
   // Remove the v0.3 credential for this path without reading or reusing it.
   // Sub2API tokens are never persisted in sessionStorage or localStorage.
   try {
@@ -305,6 +311,10 @@
     allKeys.value = "";
     $("key-filter").replaceChildren(allKeys);
     $("call-details").replaceChildren();
+    $("diagnostic-list").replaceChildren();
+    $("diagnostics").hidden = true;
+    $("detail-refusal").hidden = true;
+    text($("detail-result"), "");
     $("trend-chart").replaceChildren();
     for (const id of ["metric-requests", "metric-request-detail", "metric-success", "metric-duration", "metric-tokens", "metric-token-detail", "version-label", "model-label"]) text($(id), "—");
     $("result-filter").value = "";
@@ -543,6 +553,28 @@
     return numeric(call.status_code) >= 200 && numeric(call.status_code) < 300;
   }
 
+  function isRefusal(call) {
+    // Older adapters returned HTTP 502 for refusals. Other 400/502 errors
+    // must still appear as ordinary failures.
+    return call.error_code === "upstream_refusal";
+  }
+
+  function renderResultBadge(badge, call) {
+    const [label, tone] = isRefusal(call) ? ["拒答", "warning"] : isSuccess(call) ? ["成功", "ready"] : ["失败", "danger"];
+    badge.className = "badge badge-" + tone;
+    text(badge, label + " · " + integer(call.status_code));
+  }
+
+  function tokenUsage(call) {
+    if (call.usage_status === "reported") return { known: true, label: "已报告" };
+    if (call.usage_status === "missing") return { known: false, label: "未报告" };
+    if (call.usage_status === "invalid") return { known: false, label: "格式无效" };
+    // Prior versions stored zero both for missing usage and for actual zeros.
+    const hasLegacyUsage = [call.input_tokens, call.output_tokens, call.cached_tokens, call.cache_write_tokens]
+      .some((value) => integer(value) > 0);
+    return { known: hasLegacyUsage, label: hasLegacyUsage ? "历史记录" : "未知" };
+  }
+
   function renderRecords(force = false) {
     if (!state.snapshot) return;
     // Leave a keyboard user's currently focused detail button in place.
@@ -556,6 +588,8 @@
       if (state.filterKey && call.key_id !== state.filterKey) return false;
       if (state.filterResult === "success" && !isSuccess(call)) return false;
       if (state.filterResult === "failure" && isSuccess(call)) return false;
+      if (state.filterResult === "refusal" && !isRefusal(call)) return false;
+      if (state.filterResult === "other-error" && (isSuccess(call) || isRefusal(call))) return false;
       return true;
     });
     const pages = Math.max(1, Math.ceil(calls.length / PAGE_SIZE));
@@ -579,14 +613,17 @@
       if (keyId) key.append(element("div", "record-key-id mono", keyId));
       const result = element("td");
       result.dataset.label = "结果";
-      result.append(element("span", "badge " + (isSuccess(call) ? "badge-ready" : "badge-danger"), (isSuccess(call) ? "成功" : "失败") + " · " + integer(call.status_code)));
+      const badge = element("span");
+      renderResultBadge(badge, call);
+      result.append(badge);
       const errorCode = code(call.error_code);
-      if (errorCode) result.append(element("div", "record-error mono", errorCode));
+      if (errorCode) result.append(element("div", isRefusal(call) ? "record-refusal mono" : "record-error mono", errorCode));
       const elapsed = element("td", "", duration(call.duration_ms));
       elapsed.dataset.label = "耗时";
-      const tokens = element("td", "", count(integer(call.input_tokens) + integer(call.output_tokens)));
+      const usage = tokenUsage(call);
+      const tokens = element("td", usage.known ? "" : "muted", usage.known ? count(integer(call.input_tokens) + integer(call.output_tokens)) : "—");
       tokens.dataset.label = "Token";
-      tokens.title = "输入 " + count(call.input_tokens) + " / 输出 " + count(call.output_tokens);
+      tokens.title = usage.known ? "输入 " + count(call.input_tokens) + " / 输出 " + count(call.output_tokens) : "Token 用量" + usage.label;
       const actions = element("td");
       const detail = element("button", "text-button", "详情");
       detail.type = "button";
@@ -738,34 +775,71 @@
     }
   }
 
+  function renderDiagnostics(call) {
+    const items = Array.isArray(call.diagnostics) ? call.diagnostics.slice(0, DIAGNOSTIC_LIMIT) : [];
+    const fragment = document.createDocumentFragment();
+    for (const item of items) {
+      if (!item || (item.source !== "type" && item.source !== "field") || !FIELD_TYPES.has(item.field_type)) continue;
+      const category = item.category === "response" ? "整个响应" : DIAGNOSTIC_CATEGORIES.has(item.category) ? item.category : "custom";
+      const entry = element("li", "diagnostic-item");
+      const heading = element("div", "diagnostic-heading");
+      const malformed = ["object", "array", "number"].includes(item.field_type);
+      const label = item.refused ? "明确拒答" : malformed ? "字段格式异常" : "未标记拒答";
+      const tone = item.refused ? "warning" : malformed ? "danger" : "muted";
+      heading.append(element("strong", "", category), element("span", "badge badge-" + tone, label));
+      const source = item.source === "type" ? "type=refusal" : "refusal 字段";
+      const empty = item.field_empty ? "空标记" : "非空标记";
+      const probability = item.has_probability ? "含 probability" : "无 probability";
+      const meta = [source, item.field_type, empty, probability];
+      if (malformed && item.refused) meta.push("字段格式异常");
+      entry.append(heading, element("p", "diagnostic-meta", meta.join(" · ")));
+      fragment.append(entry);
+    }
+    $("diagnostics").hidden = !fragment.childElementCount;
+    $("diagnostic-list").replaceChildren(fragment);
+  }
+
   function openDetails(call, opener) {
     state.detailOpener = opener;
     const errorCode = code(call.error_code);
     const names = keyNames();
     const keyId = safeString(call.key_id);
+    const usage = tokenUsage(call);
+    const tokenCount = (value) => usage.known ? count(value) : "—";
+    // Migrated records may contain zero-initialized counts without metadata.
+    const hasAnswerCounts = Boolean(call.usage_status || call.upstream_request_id || call.answered_count || call.refusal_count || call.diagnostics?.length);
+    const answerCount = (value) => hasAnswerCounts && Number.isInteger(value) ? count(value) : "—";
+    renderResultBadge($("detail-result"), call);
+    $("detail-refusal").hidden = !isRefusal(call);
     const entries = [
       ["请求 ID", safeString(call.request_id) || "—", true],
+      ["上游请求 ID", safeString(call.upstream_request_id, 128) || "—", true],
       ["调用时间", date(call.at, true)],
       ["密钥", (names.get(keyId) || (keyId ? "已移除的密钥" : "未分配")) + (keyId ? " · " + keyId : "")],
       ["模型", safeString(call.model, 100) || "—"],
-      ["适配器状态", integer(call.status_code) + (isSuccess(call) ? " · 成功" : " · 失败")],
+      ["适配器状态", integer(call.status_code) || "—"],
       ["上游状态", integer(call.upstream_status_code) || "无 HTTP 响应"],
+      ["错误代码", errorCode || "无", true],
+      ["问题数量", count(call.question_count)],
+      ["有效回答数", answerCount(call.answered_count)],
+      ["拒答题数", answerCount(call.refusal_count)],
       ["总耗时", duration(call.duration_ms)],
       ["上游耗时", duration(call.upstream_duration_ms)],
-      ["输入 Token", count(call.input_tokens)],
-      ["输出 Token", count(call.output_tokens)],
-      ["缓存读取 Token", count(call.cached_tokens)],
-      ["缓存写入 Token", count(call.cache_write_tokens)],
-      ["问题数量", count(call.question_count)],
+      ["Token 用量", usage.label],
+      ["输入 Token", tokenCount(call.input_tokens)],
+      ["输出 Token", tokenCount(call.output_tokens)],
+      ["缓存读取 Token", tokenCount(call.cached_tokens)],
+      ["缓存写入 Token", tokenCount(call.cache_write_tokens)],
       ["请求体大小", count(call.request_bytes) + " bytes"],
-      ["错误代码", errorCode || "无", true],
     ];
     const fragment = document.createDocumentFragment();
     for (const [label, value, mono] of entries) {
       fragment.append(element("dt", "", label), element("dd", mono ? "long-value" : "", value));
     }
     $("call-details").replaceChildren(fragment);
+    renderDiagnostics(call);
     $("detail-dialog").showModal();
+    $("detail-content").scrollTop = 0;
     $("detail-dialog-done").focus();
   }
 

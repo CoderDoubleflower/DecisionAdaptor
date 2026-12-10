@@ -1,13 +1,13 @@
 # 协议与接入核验记录
 
-审计协议初次核验日期：2026-12-09；v0.4 的登录接入补充核验固定到下表的新提交。本文记录实际阅读的官方接口与仓库源码；它证明设计依据，不等同于使用真实账号完成端到端联调。
+审计协议初次核验日期为 2026-12-09。2026-12-10 补充核验 Sub2API 的管理员登录、审计重试与密钥冻结规则。以下依据为协议、源码和测试，真实账号的响应应以实际部署记录为准。
 
 ## 核验版本
 
 | 项目 | 版本或提交 |
 |---|---|
 | Sub2API 审计协议 | `87d122ded648e96a74bcdb1c5ab92fabd29cc1b5` |
-| Sub2API 自定义页面与登录 | `741c287a78c0d70dbfeaed0c7d2ee7a84f962495`，v0.4 核验时的 main |
+| Sub2API 自定义页面、登录、重试与密钥冻结 | `741c287a78c0d70dbfeaed0c7d2ee7a84f962495`，v0.4.1 核验基线 |
 | LLM Proxy | `v0.6.2`，`38fe37a41a1240ed77adaaded524be7e247b9020` |
 | OpenAI Decisions | 核验日官方 API reference |
 | Go 构建镜像 | 官方 `golang:1.27.5-alpine`，运行兼容基线 Go 1.26 |
@@ -56,7 +56,7 @@
 
 ## Sub2API 审计失败的行为
 
-[同步与异步处理](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L1129-L1219)显示：
+[同步与异步处理](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L1124-L1219)显示以下行为。
 
 - `observe` 模式先入异步队列并立即允许当前请求。
 - 同步 `checkSync` 在调用出错后记录 `content_moderation.audit_api_failed`，然后返回 `Allowed: true`。
@@ -71,7 +71,7 @@
 
 [API Key 测试实现](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L812-L891)会调用实际审计引擎，而不是只检查字符串格式。没有测试文本或图片时，[测试输入构造](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2955-L2987)返回 `hello`。
 
-[重试逻辑](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2011-L2054)在 Sub2API 内根据 `RetryCount` 执行。适配器自身不重试，并不消除调用方产生的重试。
+[重试逻辑](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L2006-L2054)在 Sub2API 内根据 `RetryCount` 执行。每次尝试前重新选择可用 Key。收到 400 后直接停止，不再等待或重试。如果下一次尝试时已无可选 Key，最终错误会变为 `no moderation api key available`。适配器自身不重试。
 
 ## v0.4 上游 Key 可用性切换与持久化
 
@@ -96,7 +96,7 @@ Key 列表、名称及手动 enabled 状态会持久化，删除后的 Key 不�
 
 状态文件包含真实上游 Key，目录要求 `0700`、文件及锁为 `0600`，没有应用层密钥加密。CRUD 使用同目录临时文件、同步和原子重命名后更新内存；替换前失败不提交候选状态。重命名后目录同步失败则保留已提交结果并标记 `state_durability_uncertain`，避免内存和文件不一致。累计统计和有限调用元数据每 5 秒批量保存，关闭时最终保存；崩溃可能丢失最后几秒统计。对应行为见 [管理器测试](../internal/keyring/manager_test.go)。
 
-累计总量和 Key 统计不因短期记录裁剪而归零；最近记录最多 500 条且不超过 7 天，小时汇总最多 168 项。元数据只含请求 ID、时间、Key ID、模型、状态、耗时、Token、问题数、请求字节数及固定错误代码，不含文本、规则正文、响应正文、IP 或真实 Key。[响应类型](../internal/keyring/types.go)
+累计总量和 Key 统计不因短期记录裁剪而归零。最近记录最多 500 条且不超过 7 天，小时汇总最多 168 项。调用记录包含请求 ID、时间、Key ID、模型、状态、耗时、Token、问题数、请求字节数、错误代码及受限诊断元数据，不含审核文本、规则正文、拒答理由、IP 或真实 Key。[响应类型](../internal/keyring/types.go)
 
 [OpenAI 官方限额文档](https://developers.openai.com/api/docs/guides/rate-limits#how-do-these-rate-limits-work)说明限额按组织与项目层级执行。因此，同一组织/项目创建多个 Key 不会按 Key 数倍增其共享额度。[响应头说明](https://developers.openai.com/api/docs/guides/rate-limits#rate-limits-in-headers)将 `Retry-After` 用于临时限流等等待指引；本项目遵循有效未来值，允许其长于默认冷却。对于无有效未来值的 429，本项目采用固定可配置回退冷却；它不通过读取错误正文区分临时限流与额度不足，因此恢复 Key 可用状态不代表真实额度或权限已经恢复。
 
@@ -104,9 +104,19 @@ Sub2API 的参考 TypeSafe 客户端返回状态码但不解析 `Retry-After`；
 
 ### Sub2API 对适配器 Key 的冻结
 
-参考版本的 [`markAPIKeyError` 与状态码处理](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2731-L2763)会冻结它管理的审计 API Key。[冻结时长常量](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L81-L83)将 429 的冻结时长设为 1 分钟、一般 HTTP 错误设为 10 秒。
+Sub2API [TypeSafe 客户端](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/pkg/typesafe/client.go#L160-L172)读取 HTTP 状态，丢弃错误正文。[审计服务](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation_typesafe.go#L89-L102)把状态码传给密钥管理逻辑。该层管理本地 `ADAPTER_API_KEY`，与适配器上游 Key 池独立。
 
-这里 Sub2API 管理的是本地 `ADAPTER_API_KEY`，与适配器管理的多个上游 Key 属于两层状态。适配器把上游 401/403 映射为 502，因此 Sub2API 对该本地 Key 使用一般错误的 10 秒冻结；上游 429 继续返回 429，触发 1 分钟冻结。即使池内仍有可用的其他上游 Key，下一次实际调用也可能要等 Sub2API 冻结期结束。每个审计最多一次上游调用的原则继续有效，本项目不在当前失败请求内重试。
+- [错误处理](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L2731-L2763)和[时长常量](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L81-L83)规定，400 不新增冻结，502 等一般 HTTP 错误触发 10 秒冻结，429 触发 1 分钟冻结。适配器仍把上游 401/403 映射为 502。
+- [选 Key](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L2632-L2676)时会跳过冻结项。同一引擎同一 Key 上已发出的调用稍后成功时，[成功处理](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L2713-L2729)会清零失败次数并解除冻结。
+- [Sub2API 的 400 回归测试](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation_test.go#L1333-L1357)验证 400 不会冻结密钥。
+
+v0.4.1 的[上游调用](../internal/upstream/client.go)将明确拒答从 502 改为 400，保留错误码 `upstream_refusal`。这使本次审计结束，不连带冻结其他请求依赖的入口 Key。[调用失败](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/content_moderation.go#L1191-L1216)仍返回放行，不构成命中或审核通过。
+
+### 拒答与诊断
+
+[响应解析器](../internal/bridge/response.go)只为完整的有效评分返回成功。答案的 `type: "refusal"`，或明确非空白字符串、布尔值 `true` 的 `refusal` 字段会触发拒答。兼容字段规则由本项目定义。对合法 `predicate`，`refusal` 为 `null`、空白字符串或 `false` 不视为拒答，仍校验名称和概率。其他错误结构仍按协议错误处理。
+
+分类名在诊断中只允许 13 个标准值，其余问题记为 `custom`。顶层明确拒答记为 `response`，不计入题目级 `refusal_count`。诊断最多保留 16 项，不保存拒答文本。用量独立于评分处理，只有通过校验的计数进入统计。详见[日志字段和回滚要求](../README.md#六日志数据和可靠性)。
 
 ## LLM Proxy 参考与差异
 

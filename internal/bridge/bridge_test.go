@@ -68,7 +68,7 @@ func TestRequestThirteenCategoriesAndCustomRules(t *testing.T) {
 	if err != nil || len(got.Questions) != 13 {
 		t.Fatalf("13 categories: got %v, error %v", got, err)
 	}
-	// No list of permitted categories is built into the adapter.
+	// Diagnostic category filtering never restricts custom audit questions.
 	got, err = DecodeRequest(requestJSON(t, "文本", map[string]any{"custom/new": predicateQuestion("新规则")}), testModel)
 	if err != nil || got.Questions[0].Name != "custom/new" {
 		t.Fatalf("custom category: got %v, error %v", got, err)
@@ -168,7 +168,9 @@ func TestResponseMatchesNamesAndPreservesModelUsageNumbers(t *testing.T) {
 	if got.Model != "actual-model-snapshot" || got.Answers["a"].Noul != "1" || got.Answers["b/slash"].Noul != "0.12345678901234567890123456789" {
 		t.Fatalf("model or probability mapping changed: %#v", got)
 	}
-	if !reflect.DeepEqual(got.Usage, Usage{InputTokens: 120, OutputTokens: 3}) || !reflect.DeepEqual(details, UsageDetails{CachedTokens: 80, CacheWriteTokens: 20}) {
+	if !reflect.DeepEqual(got.Usage, Usage{InputTokens: 120, OutputTokens: 3}) || details.Usage != got.Usage ||
+		details.UsageDetails != (UsageDetails{CachedTokens: 80, CacheWriteTokens: 20}) || details.UsageStatus != "reported" ||
+		details.AnsweredCount != 2 || details.RefusalCount != 0 || len(details.Diagnostics) != 0 {
 		t.Fatalf("usage mismatch: %#v, %#v", got.Usage, details)
 	}
 	encoded, err := json.Marshal(got)
@@ -227,7 +229,7 @@ func TestResponseRejectsIncompleteOrAmbiguousAnswers(t *testing.T) {
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
 			got, usage, err := DecodeResponse([]byte(body), sampleQuestions())
-			if got != nil || err == nil || usage != (UsageDetails{}) {
+			if got != nil || err == nil || usage.Usage != (Usage{}) || usage.UsageDetails != (UsageDetails{}) {
 				t.Fatalf("invalid response returned results: %#v, %#v, %v", got, usage, err)
 			}
 			if strings.Contains(err.Error(), "secret") {
@@ -240,8 +242,9 @@ func TestResponseRejectsIncompleteOrAmbiguousAnswers(t *testing.T) {
 func TestResponseInvalidUsage(t *testing.T) {
 	for _, usage := range []string{`[]`, `{"input_tokens":-1}`, `{"input_tokens":"10"}`, `{"output_tokens":null}`, `{"input_tokens":1.5}`, `{"input_tokens":9223372036854775808}`, `{"input_tokens_details":{"cached_tokens":-1}}`, `{"input_tokens_details":[]}`} {
 		body := []byte(`{"model":"m","answers":[{"name":"a","type":"predicate","probability":0}],"usage":` + usage + `}`)
-		if got, _, err := DecodeResponse(body, sampleQuestions()[:1]); got != nil || err == nil {
-			t.Fatalf("invalid usage accepted: %s, %v", usage, err)
+		if got, meta, err := DecodeResponse(body, sampleQuestions()[:1]); got != nil || err == nil ||
+			meta.UsageStatus != "invalid" || meta.Usage != (Usage{}) || meta.UsageDetails != (UsageDetails{}) {
+			t.Fatalf("invalid usage accepted: %s, %#v, %v", usage, meta, err)
 		}
 	}
 }

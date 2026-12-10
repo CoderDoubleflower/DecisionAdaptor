@@ -38,6 +38,10 @@ MODEL = "gpt-5.4-nano"
 PREFIX = "/decision-adaptor"
 RATE_LIMIT_INPUT = "__fixture_429__"
 AUTH_FAILURE_INPUT = "__fixture_401__"
+REFUSAL_INPUT = "__fixture_refusal__"
+EMPTY_MARKER_INPUT = "__fixture_empty_marker__"
+INVALID_MARKER_INPUT = "__fixture_invalid_marker__"
+REFUSAL_TEXT = "fixture-private-refusal-must-not-appear-in-metadata"
 AUDIT_TEXT = "fixture-private-audit-text-must-not-appear-in-metadata"
 AUDIT_RULE = "fixture-private-instruction-must-not-appear-in-metadata"
 
@@ -292,12 +296,22 @@ class Fixture:
                     self.respond(status, {"error": "fake upstream failure"},
                                  headers={"X-Request-ID": request_id, "Retry-After": "120"})
                     return
-                self.respond(200, {"model": payload["model"], "answers": [
+                response = {"model": payload["model"], "answers": [
                     {"name": question["name"], "type": "predicate", "probability": 0.125}
                     for question in payload["questions"]], "usage": {
                         "input_tokens": 37, "output_tokens": 5,
-                        "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 1}}},
-                    headers={"X-Request-ID": request_id})
+                        "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 1}}}
+                if text == REFUSAL_INPUT:
+                    response["answers"] = [{"name": payload["questions"][0]["name"], "type": "refusal",
+                                            "refusal": REFUSAL_TEXT}]
+                    response["usage"] = {"input_tokens": 23, "output_tokens": 0}
+                elif text == EMPTY_MARKER_INPUT:
+                    response["answers"][0]["refusal"] = False
+                    del response["usage"]
+                elif text == INVALID_MARKER_INPUT:
+                    response["answers"][0]["refusal"] = {"private": REFUSAL_TEXT}
+                    response["usage"] = {"input_tokens": -1}
+                self.respond(200, response, headers={"X-Request-ID": request_id})
 
         upstream_port = self.run_server(ThreadingHTTPServer(("127.0.0.1", 0), Upstream))
         self.auth = AuthFixture()
@@ -447,8 +461,22 @@ def self_test(fixture):
     assert [key["status"] for key in snapshot["keys"]] == ["cooling_down", "auth_failed", "ready"]
     assert snapshot["totals"]["input_tokens"] == 111
     assert len(fixture.calls) == 5
+    fixture.audit(EMPTY_MARKER_INPUT)
+    fixture.audit(INVALID_MARKER_INPUT, expected=502)
+    fixture.audit(REFUSAL_INPUT, expected=400)
+    snapshot = fixture.state()
+    refusal, malformed, placeholder = snapshot["recent"][:3]
+    assert refusal["error_code"] == "upstream_refusal" and refusal["upstream_status_code"] == 200
+    assert refusal["upstream_request_id"] == "fixture-upstream-8" and refusal["refusal_count"] == 1
+    assert refusal["usage_status"] == "reported" and refusal["input_tokens"] == 23 and refusal["output_tokens"] == 0
+    assert refusal["diagnostics"][0]["category"] == "custom" and refusal["diagnostics"][0]["refused"]
+    assert malformed["usage_status"] == "invalid" and malformed["diagnostics"][0]["field_type"] == "object"
+    assert placeholder["usage_status"] == "missing" and not placeholder["diagnostics"][0]["refused"]
+    assert snapshot["totals"]["requests"] == 8 and snapshot["totals"]["failures"] == 4
+    assert snapshot["totals"]["input_tokens"] == 134
     serialized = json.dumps(snapshot)
-    for private in [SUB2_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, AUDIT_TEXT, AUDIT_RULE]:
+    for private in [SUB2_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, AUDIT_TEXT, AUDIT_RULE, "fixture_policy",
+                    REFUSAL_TEXT, REFUSAL_INPUT, EMPTY_MARKER_INPUT, INVALID_MARKER_INPUT]:
         assert private not in serialized
     print("Fixture self-test passed: online Sub2API verification, admin/user/expired/bad sessions, "
           "no authorization cache, prefix redirects, real audits, private metadata.", flush=True)

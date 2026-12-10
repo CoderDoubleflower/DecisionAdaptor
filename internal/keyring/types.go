@@ -5,6 +5,8 @@ package keyring
 import (
 	"errors"
 	"time"
+
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/bridge"
 )
 
 var (
@@ -69,21 +71,26 @@ type KeyView struct {
 // Call holds audit metadata only. It intentionally has no text, rule, header,
 // address, or credential fields. Record additionally sanitizes string fields.
 type Call struct {
-	RequestID          string    `json:"request_id"`
-	At                 time.Time `json:"at"`
-	KeyID              string    `json:"key_id"`
-	Model              string    `json:"model"`
-	StatusCode         int       `json:"status_code"`
-	UpstreamStatusCode int       `json:"upstream_status_code"`
-	DurationMS         int64     `json:"duration_ms"`
-	UpstreamDurationMS int64     `json:"upstream_duration_ms"`
-	InputTokens        int64     `json:"input_tokens"`
-	OutputTokens       int64     `json:"output_tokens"`
-	CachedTokens       int64     `json:"cached_tokens"`
-	CacheWriteTokens   int64     `json:"cache_write_tokens"`
-	QuestionCount      int       `json:"question_count"`
-	RequestBytes       int       `json:"request_bytes"`
-	ErrorCode          string    `json:"error_code"`
+	RequestID          string                    `json:"request_id"`
+	UpstreamRequestID  string                    `json:"upstream_request_id,omitempty"`
+	At                 time.Time                 `json:"at"`
+	KeyID              string                    `json:"key_id"`
+	Model              string                    `json:"model"`
+	StatusCode         int                       `json:"status_code"`
+	UpstreamStatusCode int                       `json:"upstream_status_code"`
+	DurationMS         int64                     `json:"duration_ms"`
+	UpstreamDurationMS int64                     `json:"upstream_duration_ms"`
+	InputTokens        int64                     `json:"input_tokens"`
+	OutputTokens       int64                     `json:"output_tokens"`
+	CachedTokens       int64                     `json:"cached_tokens"`
+	CacheWriteTokens   int64                     `json:"cache_write_tokens"`
+	UsageStatus        string                    `json:"usage_status,omitempty"`
+	QuestionCount      int                       `json:"question_count"`
+	AnsweredCount      int                       `json:"answered_count"`
+	RefusalCount       int                       `json:"refusal_count"`
+	Diagnostics        []bridge.AnswerDiagnostic `json:"diagnostics,omitempty"`
+	RequestBytes       int                       `json:"request_bytes"`
+	ErrorCode          string                    `json:"error_code"`
 }
 
 type Persistence struct {

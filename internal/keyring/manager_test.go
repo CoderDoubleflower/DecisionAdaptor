@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/bridge"
 )
 
 func openTestManager(t *testing.T, options Options) *Manager {
@@ -316,7 +318,7 @@ func TestRetentionLimitsAndCounterSaturation(t *testing.T) {
 func TestSnapshotAndMetadataNeverExposeCredentials(t *testing.T) {
 	upstream, adapter, admin := "upstream-private-secret", "adapter-private-secret", "admin-private-secret"
 	m := openTestManager(t, Options{InitialKeys: []string{upstream}, ForbiddenKeys: []string{adapter, admin}})
-	m.Record(Call{RequestID: "request-" + upstream, Model: admin, ErrorCode: adapter, KeyID: upstream, StatusCode: 502})
+	m.Record(Call{RequestID: "request-" + upstream, UpstreamRequestID: "req-" + adapter, Model: admin, ErrorCode: adapter, KeyID: upstream, StatusCode: 502})
 	for _, private := range []string{upstream, adapter, admin} {
 		if got := m.SanitizeRequestID("req-" + private); got != "" {
 			t.Fatal("request ID exposed a configured credential")
@@ -331,7 +333,7 @@ func TestSnapshotAndMetadataNeverExposeCredentials(t *testing.T) {
 	if m.SanitizeRequestID("req-"+upstream) != "" {
 		t.Fatal("an in-flight deleted key could leak through request metadata")
 	}
-	m.Record(Call{RequestID: "prior-metadata", Model: "future-private-key", StatusCode: 200})
+	m.Record(Call{RequestID: "prior-metadata", UpstreamRequestID: "req-future-private-key", Model: "future-private-key", StatusCode: 200})
 	if _, err := m.Add("new key", "future-private-key"); err != nil {
 		t.Fatal(err)
 	}
@@ -348,6 +350,51 @@ func TestSnapshotAndMetadataNeverExposeCredentials(t *testing.T) {
 	data, err = json.Marshal(lease)
 	if err != nil || string(data) != "{}" {
 		t.Fatal("lease can accidentally be serialized with credentials")
+	}
+}
+
+func TestDiagnosticMetadataIsPrivateAndSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "state.json")
+	opts := Options{Path: path, InitialKeys: []string{"test-persistent-key"}}
+	m := openTestManager(t, opts)
+	items := []bridge.AnswerDiagnostic{
+		{Category: "hate/threatening", Source: "type", FieldType: "absent", FieldEmpty: true, Refused: true},
+		{Category: "CUSTOM-PRIVATE-NAME", Source: "field", FieldType: "boolean", Refused: true},
+		{Category: "hate", Source: "UNTRUSTED-SOURCE", FieldType: "string"},
+		{Category: "hate", Source: "field", FieldType: "UNTRUSTED-TYPE"},
+	}
+	m.Record(Call{RequestID: "req-one", UpstreamRequestID: "req_provider", KeyID: "key_1",
+		StatusCode: 400, UpstreamStatusCode: 200, ErrorCode: "upstream_refusal",
+		QuestionCount: 13, AnsweredCount: 11, RefusalCount: 2, Diagnostics: items,
+		UsageStatus: "reported", InputTokens: 30, OutputTokens: 1, CachedTokens: 20})
+	// Neither the producer nor a reader owns the manager's copy.
+	items[0].Category = "producer-alias"
+	snap := m.Snapshot()
+	if len(snap.Recent) != 1 || len(snap.Recent[0].Diagnostics) != 2 {
+		t.Fatal("diagnostic metadata was not sanitized")
+	}
+	snap.Recent[0].Diagnostics[0].Category = "reader-alias"
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"CUSTOM-PRIVATE-NAME", "UNTRUSTED-", "producer-alias", "reader-alias"} {
+		if strings.Contains(string(data), forbidden) {
+			t.Fatal("private or aliased diagnostic on disk")
+		}
+	}
+	fresh := openTestManager(t, opts).Snapshot()
+	if len(fresh.Recent) != 1 || fresh.Totals.Failures != 1 || fresh.Totals.InputTokens != 30 || fresh.Keys[0].Stats.OutputTokens != 1 {
+		t.Fatal("failed-call statistics did not survive restart")
+	}
+	rec := fresh.Recent[0]
+	if rec.UpstreamRequestID != "req_provider" || rec.AnsweredCount != 11 || rec.RefusalCount != 2 ||
+		rec.UsageStatus != "reported" || rec.CachedTokens != 20 || len(rec.Diagnostics) != 2 ||
+		rec.Diagnostics[0].Category != "hate/threatening" || rec.Diagnostics[1].Category != "custom" {
+		t.Fatalf("unexpected persisted diagnostics: %+v", rec)
 	}
 }
 

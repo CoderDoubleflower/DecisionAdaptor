@@ -49,9 +49,9 @@
 
       <section class="metrics-grid" aria-label="累计调用概览">
         <article class="metric-card"><p class="metric-label">累计请求</p><p id="metric-requests" class="metric-value">—</p><p id="metric-request-detail" class="metric-caption">正在加载</p></article>
-        <article class="metric-card"><p class="metric-label">成功率</p><p id="metric-success" class="metric-value">—</p><p class="metric-caption">按适配器返回结果统计</p></article>
+        <article class="metric-card"><p class="metric-label">成功率</p><p id="metric-success" class="metric-value">—</p><p class="metric-caption">按适配器响应统计，拒答计入失败</p></article>
         <article class="metric-card"><p class="metric-label">平均耗时</p><p id="metric-duration" class="metric-value">—</p><p class="metric-caption">从收到请求到完成响应</p></article>
-        <article class="metric-card"><p class="metric-label">累计 Token</p><p id="metric-tokens" class="metric-value">—</p><p id="metric-token-detail" class="metric-caption">输入 — · 输出 —</p></article>
+        <article class="metric-card"><p class="metric-label">累计 Token（已报告）</p><p id="metric-tokens" class="metric-value">—</p><p id="metric-token-detail" class="metric-caption">输入 — · 输出 —</p></article>
       </section>
 
       <section class="panel trend-panel" aria-labelledby="trend-title">
@@ -69,7 +69,22 @@
       </section>
 
       <section class="panel records-panel" aria-labelledby="records-title">
-        <div class="panel-heading records-heading"><div><h2 id="records-title" tabindex="-1">最近调用</h2><p id="retention-label" class="section-caption">仅保留调用元数据，不记录提示词或响应正文。</p></div><div class="record-filters"><div><label for="key-filter" class="sr-only">筛选密钥</label><select id="key-filter"><option value="">全部密钥</option></select></div><div><label for="result-filter" class="sr-only">筛选调用结果</label><select id="result-filter"><option value="">全部结果</option><option value="success">成功</option><option value="failure">失败</option></select></div></div></div>
+        <div class="panel-heading records-heading">
+          <div><h2 id="records-title" tabindex="-1">最近调用</h2><p id="retention-label" class="section-caption">仅保留调用元数据，不记录提示词或响应正文。</p></div>
+          <div class="record-filters">
+            <div><label for="key-filter" class="sr-only">筛选密钥</label><select id="key-filter"><option value="">全部密钥</option></select></div>
+            <div>
+              <label for="result-filter" class="sr-only">筛选调用结果</label>
+              <select id="result-filter">
+                <option value="">全部结果</option>
+                <option value="success">成功</option>
+                <option value="failure">失败（含拒答）</option>
+                <option value="refusal">仅拒答</option>
+                <option value="other-error">其他失败</option>
+              </select>
+            </div>
+          </div>
+        </div>
         <div class="records-table-wrap"><table class="records-table"><caption class="sr-only">最近调用记录，每页 20 条</caption><thead><tr><th scope="col">时间 / 请求 ID</th><th scope="col">密钥</th><th scope="col">结果</th><th scope="col">耗时</th><th scope="col">Token</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead><tbody id="records-body"></tbody></table></div>
         <div id="records-empty" class="empty-state compact-empty" hidden><h3 id="records-empty-title">还没有调用记录</h3><p id="records-empty-message">审计请求完成后会出现在这里。</p></div>
         <div class="pagination"><p id="page-label" class="muted">第 1 / 1 页 · 共 0 条</p><div class="pagination-actions"><button id="previous-page" class="button button-secondary button-small" type="button">上一页</button><button id="next-page" class="button button-secondary button-small" type="button">下一页</button></div></div>
@@ -91,9 +106,20 @@
   </dialog>
 
   <dialog id="detail-dialog" class="dialog detail-dialog" aria-labelledby="detail-dialog-title">
-    <div class="dialog-heading"><h2 id="detail-dialog-title">调用详情</h2><button id="detail-dialog-close" class="icon-button" type="button" aria-label="关闭调用详情">×</button></div>
-    <p class="dialog-description">仅展示调用元数据，不包含请求或响应正文。</p>
-    <dl id="call-details" class="detail-list"></dl>
+    <div class="dialog-heading">
+      <div class="detail-heading"><h2 id="detail-dialog-title">调用详情</h2><span id="detail-result" class="badge"></span></div>
+      <button id="detail-dialog-close" class="icon-button" type="button" aria-label="关闭调用详情">×</button>
+    </div>
+    <div id="detail-content" class="detail-content" tabindex="0" role="region" aria-label="调用元数据与诊断">
+      <p id="detail-refusal" class="refusal-notice" hidden>检测到上游拒答标记，未获得完整评分。请在 Sub2API 审核记录中查看该请求的处理结果。</p>
+      <dl id="call-details" class="detail-list"></dl>
+      <section id="diagnostics" class="diagnostics" aria-labelledby="diagnostics-title" hidden>
+        <h3 id="diagnostics-title">拒答标记诊断</h3>
+        <p class="section-caption">最多展示 16 条，仅记录字段结构。上方计数涵盖全部题目，不含整个响应的拒答标记。</p>
+        <ul id="diagnostic-list" class="diagnostic-list"></ul>
+      </section>
+      <p class="section-caption detail-privacy">仅展示调用元数据，不包含请求或响应正文。</p>
+    </div>
     <div class="dialog-actions"><button id="detail-dialog-done" class="button button-primary" type="button">关闭</button></div>
   </dialog>
   <div id="announcer" class="sr-only" role="status" aria-live="polite"></div>

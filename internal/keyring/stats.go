@@ -4,6 +4,8 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	"github.com/CoderDoubleflower/DecisionAdaptor/internal/bridge"
 )
 
 // Record only updates memory. The periodic writer and Close persist batched
@@ -52,6 +54,27 @@ func (m *Manager) sanitizeCallLocked(call Call, now time.Time) Call {
 	if !validIdentifier(call.RequestID, 128) || m.containsSecretLocked(call.RequestID) {
 		call.RequestID = ""
 	}
+	if !validIdentifier(call.UpstreamRequestID, 128) || m.containsSecretLocked(call.UpstreamRequestID) {
+		call.UpstreamRequestID = ""
+	}
+	switch call.UsageStatus {
+	case "reported", "missing", "invalid":
+	default:
+		call.UsageStatus = ""
+	}
+	// Snapshot and Record both pass through here. Own the slice, recheck
+	// persisted values and never accept arbitrary question names or text.
+	raw := call.Diagnostics
+	call.Diagnostics = nil
+	if len(raw) > 0 {
+		n := min(len(raw), bridge.MaxDiagnostics)
+		call.Diagnostics = make([]bridge.AnswerDiagnostic, 0, n)
+		for _, item := range raw[:n] {
+			if safe, ok := bridge.SanitizeDiagnostic(item); ok {
+				call.Diagnostics = append(call.Diagnostics, safe)
+			}
+		}
+	}
 	if _, ok := keyNumber(call.KeyID); !ok {
 		call.KeyID = ""
 	}
@@ -72,6 +95,8 @@ func (m *Manager) sanitizeCallLocked(call Call, now time.Time) Call {
 	call.InputTokens, call.OutputTokens = max(0, call.InputTokens), max(0, call.OutputTokens)
 	call.CachedTokens, call.CacheWriteTokens = max(0, call.CachedTokens), max(0, call.CacheWriteTokens)
 	call.QuestionCount, call.RequestBytes = max(0, call.QuestionCount), max(0, call.RequestBytes)
+	call.AnsweredCount = min(call.QuestionCount, max(0, call.AnsweredCount))
+	call.RefusalCount = min(call.QuestionCount-call.AnsweredCount, max(0, call.RefusalCount))
 	return call
 }
 

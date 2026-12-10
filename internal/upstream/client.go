@@ -31,12 +31,12 @@ type Error struct {
 func (e *Error) Error() string { return e.Message }
 
 type Metadata struct {
-	StatusCode   int
-	RequestID    string
-	Duration     time.Duration
-	UsageDetails bridge.UsageDetails
-	KeyID        string
-	KeyState     string
+	bridge.ResponseMetadata
+	StatusCode int
+	RequestID  string
+	Duration   time.Duration
+	KeyID      string
+	KeyState   string
 }
 
 type Client struct {
@@ -175,15 +175,20 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	if int64(len(responseBody)) > c.maxResponseBytes {
 		return nil, meta, responseTooLarge()
 	}
-	result, details, err := bridge.DecodeResponse(responseBody, decision.Questions)
+	result, meta.ResponseMetadata, err = bridge.DecodeResponse(responseBody, decision.Questions)
 	if err != nil {
 		var invalid *bridge.ValidationError
 		if errors.As(err, &invalid) {
+			// Sub2API stops retries on 400 without freezing the shared adapter
+			// credential. A refusal is specific to the input, not a gateway
+			// outage. Never turn it into a successful or partial score.
+			if invalid.Code == "upstream_refusal" {
+				return nil, meta, newError(http.StatusBadRequest, invalid.Code, invalid.Message)
+			}
 			return nil, meta, newError(http.StatusBadGateway, invalid.Code, invalid.Message)
 		}
 		return nil, meta, newError(http.StatusBadGateway, "invalid_upstream_response", "Upstream returned an incomplete or invalid decision response")
 	}
-	meta.UsageDetails = details
 	return result, meta, nil
 }
 

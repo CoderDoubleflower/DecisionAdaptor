@@ -48,6 +48,29 @@ type Usage struct {
 }
 
 type UsageDetails struct {
-	CachedTokens     int64
-	CacheWriteTokens int64
+	CachedTokens     int64 `json:"cached_tokens"`
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+}
+
+// ResponseMetadata describes a complete or unsuccessful upstream attempt.
+// These fields are internal and never change the System One wire format.
+type ResponseMetadata struct {
+	Usage
+	UsageDetails
+	UsageStatus   string             `json:"usage_status"`
+	AnsweredCount int                `json:"answered_count"`
+	RefusalCount  int                `json:"refusal_count"`
+	Diagnostics   []AnswerDiagnostic `json:"diagnostics,omitempty"`
+}
+
+const MaxDiagnostics = 16
+
+// AnswerDiagnostic deliberately has no free-form reason or upstream name.
+type AnswerDiagnostic struct {
+	Category       string `json:"category"`
+	Source         string `json:"source"`
+	FieldType      string `json:"field_type"`
+	FieldEmpty     bool   `json:"field_empty"`
+	HasProbability bool   `json:"has_probability"`
+	Refused        bool   `json:"refused"`
 }

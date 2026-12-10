@@ -762,11 +762,14 @@ a {
   color:var(--muted);
   margin-top:2px;
 }
-.record-error {
+.record-error,.record-refusal {
   font-size:12px;
   color:var(--danger);
   margin-top:3px;
   overflow-wrap:anywhere;
+}
+.record-refusal {
+  color:var(--warning);
 }
 .record-key-id {
   font-size:12px;
@@ -852,8 +855,38 @@ a {
   font-size:13px;
   overflow-wrap:anywhere;
 }
-.detail-dialog {
-  width:min(540px,calc(100% - 32px));
+.detail-dialog[open] {
+  display:flex;
+  flex-direction:column;
+  width:min(710px,calc(100% - 32px));
+}
+.detail-heading,.diagnostic-heading {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+}
+.detail-content {
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  margin:10px -4px 0;
+  padding:0 4px;
+  min-height:0;
+}
+.detail-content:focus-visible {
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+}
+.detail-dialog .dialog-actions {
+  margin-top:14px;
+}
+.refusal-notice {
+  padding:10px 12px;
+  margin-bottom:8px;
+  border-radius:8px;
+  background:var(--warning-soft);
+  color:var(--warning);
+  font-size:13px;
 }
 .detail-list {
   display:grid;
@@ -876,6 +909,49 @@ a {
 .detail-list dd.long-value {
   font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
   font-size:12px;
+}
+.diagnostics {
+  margin-top:16px;
+}
+.diagnostic-list {
+  display:grid;
+  gap:8px;
+  padding:0;
+  margin:10px 0 0;
+  list-style:none;
+}
+.diagnostic-item {
+  background:var(--panel-soft);
+  border:1px solid var(--border);
+  border-radius:8px;
+  padding:10px 12px;
+  overflow-wrap:anywhere;
+  font-size:13px;
+}
+.diagnostic-heading {
+  justify-content:space-between;
+  gap:6px;
+}
+.diagnostic-meta,.detail-privacy {
+  font-size:12px;
+  color:var(--muted);
+}
+.diagnostic-meta {
+  margin-top:4px;
+}
+.detail-privacy {
+  margin:12px 0 2px;
+}
+@media(min-width:680px) {
+  .detail-list {
+    grid-template-columns:110px minmax(0,1fr) 110px minmax(0,1fr);
+  }
+  .detail-list dd {
+    padding-right:10px;
+  }
+  .detail-list dd:nth-of-type(-n+2),.detail-list dd:last-child {
+    grid-column:2/-1;
+  }
 }
 .is-busy {
   cursor:progress;

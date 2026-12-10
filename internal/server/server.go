@@ -84,8 +84,6 @@ type auditEvent struct {
 	errorCode     string
 	questionCount int
 	requestBytes  int
-	inputTokens   int64
-	outputTokens  int64
 	upstream      upstream.Metadata
 }
 
@@ -95,11 +93,13 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		duration := time.Since(start)
 		if event.authenticated {
-			s.manager.Record(keyring.Call{RequestID: event.requestID, At: start.UTC(), KeyID: event.upstream.KeyID,
-				Model: s.cfg.OpenAIModel, StatusCode: event.status, UpstreamStatusCode: event.upstream.StatusCode,
-				DurationMS: duration.Milliseconds(), UpstreamDurationMS: event.upstream.Duration.Milliseconds(),
-				InputTokens: event.inputTokens, OutputTokens: event.outputTokens,
-				CachedTokens: event.upstream.UsageDetails.CachedTokens, CacheWriteTokens: event.upstream.UsageDetails.CacheWriteTokens,
+			meta := event.upstream
+			s.manager.Record(keyring.Call{RequestID: event.requestID, At: start.UTC(), KeyID: meta.KeyID,
+				Model: s.cfg.OpenAIModel, StatusCode: event.status, UpstreamStatusCode: meta.StatusCode,
+				UpstreamRequestID: meta.RequestID, DurationMS: duration.Milliseconds(), UpstreamDurationMS: meta.Duration.Milliseconds(),
+				InputTokens: meta.InputTokens, OutputTokens: meta.OutputTokens, UsageStatus: meta.UsageStatus,
+				CachedTokens: meta.CachedTokens, CacheWriteTokens: meta.CacheWriteTokens,
+				AnsweredCount: meta.AnsweredCount, RefusalCount: meta.RefusalCount, Diagnostics: meta.Diagnostics,
 				QuestionCount: event.questionCount, RequestBytes: event.requestBytes, ErrorCode: event.errorCode})
 		}
 		s.logAudit(r, event, duration)
@@ -169,7 +169,6 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 		fail(failure.StatusCode, failure.Type, failure.Code, failure.Message)
 		return
 	}
-	event.inputTokens, event.outputTokens = response.Usage.InputTokens, response.Usage.OutputTokens
 	event.status, event.errorCode = http.StatusOK, ""
 	writeJSON(w, http.StatusOK, response)
 }
@@ -202,9 +201,11 @@ func (s *Server) logAudit(r *http.Request, e auditEvent, duration time.Duration)
 		slog.String("model", s.cfg.OpenAIModel), slog.Int64("duration_ms", duration.Milliseconds()),
 		slog.Int64("upstream_duration_ms", e.upstream.Duration.Milliseconds()),
 		slog.Int("question_count", e.questionCount), slog.Int("request_bytes", e.requestBytes),
-		slog.Int64("input_tokens", e.inputTokens), slog.Int64("output_tokens", e.outputTokens),
-		slog.Int64("cached_tokens", e.upstream.UsageDetails.CachedTokens),
-		slog.Int64("cache_write_tokens", e.upstream.UsageDetails.CacheWriteTokens),
+		slog.Int("answered_count", e.upstream.AnsweredCount), slog.Int("refusal_count", e.upstream.RefusalCount),
+		slog.Any("diagnostics", e.upstream.Diagnostics), slog.String("usage_status", e.upstream.UsageStatus),
+		slog.Int64("input_tokens", e.upstream.InputTokens), slog.Int64("output_tokens", e.upstream.OutputTokens),
+		slog.Int64("cached_tokens", e.upstream.CachedTokens),
+		slog.Int64("cache_write_tokens", e.upstream.CacheWriteTokens),
 		slog.String("error_code", e.errorCode))
 }
 

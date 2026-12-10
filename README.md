@@ -4,11 +4,11 @@
 
 `Sub2API → POST /v1/systemone → DecisionAdaptor → POST /v1/decisions → OpenAI`
 
-适配器只处理审计请求。审计类别、规则、阈值、放行或拦截、记录和处罚仍由 Sub2API 管理。它完整保留收到的文本和规则，不在内部硬编码 Sub2API 的 13 个类别，也不添加第二套风险阈值。
+适配器只处理审计请求，按收到的文本、问题和规则转换。审计类别、规则、阈值、放行或拦截、记录和处罚仍由 Sub2API 管理。适配器只在诊断信息中识别 Sub2API 的 13 个标准分类，不限制自定义问题，也不另设风险阈值。
 
 ## 当前状态和兼容范围
 
-本版本实现文本 `noul → predicate → noul` 转换，默认模型为 `gpt-6-luna`。审计协议核验基于 2026-12-09 的 OpenAI 官方文档、Sub2API 提交 `87d122d` 和 LLM Proxy `v0.6.2`；v0.4 的自定义页面与登录接入另核验至 Sub2API 提交 `741c287`。详细链接及结论见 [协议核验记录](docs/protocol-verification.md)。
+本版本实现文本 `noul → predicate → noul` 转换，默认模型为 `gpt-6-luna`。审计协议核验基于 2026-12-09 的 OpenAI 官方文档、Sub2API 提交 `87d122d` 和 LLM Proxy `v0.6.2`；v0.4 的自定义页面、登录接入及审计密钥冻结规则另核验至 Sub2API 提交 `741c287`。详细链接及结论见 [协议核验记录](docs/protocol-verification.md)。
 
 - v0.4 从 Sub2API 管理员自定义页面进入即可自动验证身份，无需额外管理密码。每次管理 API 都向固定 Sub2API 地址实时验证管理员权限，不缓存授权结果。
 - 管理页面提供累计用量、近 24 小时趋势和最近调用，以及 OpenAI Key 在线添加、命名、启停和删除。
@@ -20,7 +20,7 @@
 - 默认部署使用固定版本的 GHCR 镜像；服务器只需 `docker-compose.yml` 和 `.env` 两个文件，无需源码或 Go 编译器。镜像和下载文件对应同一个 Release。
 - 自动化测试使用模拟上游，不需要真实 OpenAI API Key。真实 OpenAI、Sub2API 和用户 Caddy 环境尚需部署后联调；CI 和发布结果以对应提交的实际记录为准。
 
-**故障语义：**适配器会将上游失败、拒绝和无效结果作为错误返回，不会伪造低风险结果。核验版本的 Sub2API 在内容审计 API 失败后会放行当前请求，包含同步 `pre_block` 模式。因此，适配器返回错误并不构成“审计故障时阻断”的保证。[源码与测试依据](docs/protocol-verification.md#sub2api-审计失败的行为)
+**v0.4.1 起，明确拒答返回 HTTP 400 `upstream_refusal`。** 核验版本的 Sub2API 收到 400 后停止该次重试，不会因此冻结 `ADAPTER_API_KEY`。这次请求仍未获得审核评分，Sub2API 在审计 API 失败时会放行当前请求，包括同步 `pre_block` 模式。适配器不会用虚构的概率补齐结果。[冻结与重试依据](docs/protocol-verification.md#sub2api-对适配器-key-的冻结) · [审计失败处理](docs/protocol-verification.md#sub2api-审计失败的行为)
 
 ## 一、使用镜像部署
 
@@ -28,21 +28,21 @@
 
 需要 Linux Docker 主机及 Docker Compose v2；已有支持 TypeSafe 内容审计的 Sub2API。审计链路不需要 GPU 或反向代理，也不需要修改 Sub2API 主程序。若要把管理页面嵌入 Sub2API，可按后文为现有 Caddy 增加一个同源子路径。
 
-以下以 `v0.4.0` 发布产物为目标。执行前请在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 确认对应版本及镜像已发布；本文不把文档更新视为发布成功的证明。首次部署时只下载两个配置文件：
+以下以 `v0.4.1` 发布产物为目标。执行前请在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 确认对应版本及镜像已发布；本文不把文档更新视为发布成功的证明。首次部署时只下载两个配置文件：
 
 ```bash
 mkdir -p decisions-adapter
 cd decisions-adapter
 curl --fail --location --output docker-compose.yml \
-  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.0/docker-compose.yml
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.1/docker-compose.yml
 if [ ! -e .env ]; then
   curl --fail --location --output .env \
-    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.0/env.example
+    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.1/env.example
 fi
 chmod 600 .env
 ```
 
-环境变量模板下载后直接命名为 `.env`；上面的命令会保留已有 `.env`。也可以从 [v0.4.0 Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/tag/v0.4.0) 手动下载 `docker-compose.yml` 和 `env.example`，将后者改名为 `.env`。已有部署请先阅读升级章节，不要覆盖现有凭据。
+环境变量模板下载后直接命名为 `.env`；上面的命令会保留已有 `.env`。也可以从 [v0.4.1 Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/tag/v0.4.1) 手动下载 `docker-compose.yml` 和 `env.example`，将后者改名为 `.env`。已有部署请先阅读升级章节，不要覆盖现有凭据。
 
 确认现有 Sub2API 所在网络。以下容器名按实际情况调整：
 
@@ -60,7 +60,7 @@ docker inspect "$SUB2API_CONTAINER" --format '{{json .NetworkSettings.Networks}}
 
 ```dotenv
 SUB2API_NETWORK=sub2api_default
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.0
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.1
 ADAPTER_ADMIN_PORT=18080
 
 OPENAI_BASE_URL=https://api.openai.com/v1
@@ -198,7 +198,7 @@ JWT 含 `bnd` 时，适配器会先检查明显的上下文不匹配，返回 `s
 
 ### 4. 使用管理页面
 
-页面提供累计请求/成功率/耗时/Token、近 24 小时趋势、密钥状态和最近调用。可按密钥和成功/失败筛选，每页 20 条，并查看请求 ID、状态码、耗时、用量和固定错误代码。页面不返回已保存的真实 Key 或尾号，也不展示提示词与响应正文。
+页面提供累计请求、成功率、耗时、Token、近 24 小时趋势、密钥状态和最近调用。按密钥或结果筛选，每页 20 条。选择拒答记录查看上游请求 ID、受影响的分类、拒答标记和用量状态。累计失败仍包含拒答。页面不展示已保存的真实 Key 或尾号、提示词、拒答理由或响应正文。
 
 每 10 秒自动刷新，可暂停或手动刷新；页面隐藏时停止轮询。主题读取 Sub2API 传入的 `theme=light|dark`，独立打开时按浏览器偏好选择。新增、改名、启停、删除会在线生效，**仅影响后续新请求，已发出的在途请求可以完成**。删除须确认；上游 401 后可显式“重新启用”，但这不会修复真实的无效 Key 或项目权限。
 
@@ -229,7 +229,7 @@ JWT 含 `bnd` 时，适配器会先检查明显的上下文不匹配，返回 `s
 | `HTTPS_PROXY` | 空 | 可选 HTTPS 上游代理 |
 | `NO_PROXY` | 空 | 不经过代理的主机、IP、CIDR，可用逗号分隔 |
 | `SUB2API_NETWORK` | 无 | Compose 使用的现有 Docker 网络名 |
-| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:0.4.0` | Compose 使用的发布镜像；可固定其他版本标签或 digest |
+| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:0.4.1` | Compose 使用的发布镜像；可固定其他版本标签或 digest |
 | `ADAPTER_ADMIN_PORT` | `18080` | Compose 映射到宿主机 `127.0.0.1` 的端口；修改后同步调整主机 Caddy upstream |
 
 支持 Go 标准代理环境变量及其小写形式；大写优先。程序在启动时检查配置，非法配置直接退出。`OPENAI_BASE_URL` 禁止 URL 内凭据、query 和 fragment；末尾斜杠会规范化。不允许请求调用者覆盖上游地址或上游鉴权。
@@ -250,6 +250,7 @@ JWT 含 `bnd` 时，适配器会先检查明显的上下文不匹配，返回 `s
 | 403 | 固定冷却 10 分钟 | 502 |
 | 429，含有效且指向未来的 `Retry-After` | 冷却到指定时间，优先于默认值，允许长于默认冷却 | 429 |
 | 429，缺少/无效/已到期的 `Retry-After` | 按 `OPENAI_KEY_COOLDOWN_MS` 冷却 | 429 |
+| 上游 HTTP 200，响应明确拒答 | 保持当前 Key 的状态 | 400 `upstream_refusal` |
 | 网络错误、超时、上游 5xx 或其他错误 | 不因该错误禁用或冷却 Key，后续请求仍可使用它 | 按错误类型返回 502/504 等 |
 
 `Retry-After` 支持有效的正整数秒数或未来的 HTTP 日期。全部 Key 均不可用或池为空时，适配器不调用上游，直接返回 503，错误码为 `upstream_keys_unavailable`。如果还存在等待冷却结束的可启用 Key，响应包含距最早恢复时间的 `Retry-After` 秒数；空池、全部手动停用或全部因 401 失效时，不提供恢复时间。
@@ -258,7 +259,7 @@ JWT 含 `bnd` 时，适配器会先检查明显的上下文不匹配，返回 `s
 
 修改 `.env` 中的 Sub2API 地址、可信代理、上游地址、模型等进程配置后，执行 `docker compose up -d` 重新创建容器；仅执行 `docker restart` 不会加载新的 `.env`。已有持久化池的 Key 列表应通过管理页面修改，不通过改变上游 Key 环境变量覆盖。
 
-Sub2API 还管理它所配置的那个本地审计 Key：核验版本收到 429 时冻结该 Key 1 分钟，收到 502 时冻结 10 秒；上游 401/403 经适配器返回的是 502。因此，即使适配器池内已有其他可用 Key，Sub2API 也可能要等自己的冻结期结束后才再次调用适配器。这一切换只作用于后续实际到达适配器的请求，不改变 Sub2API 的失败放行策略。[冻结逻辑与时长依据](docs/protocol-verification.md#sub2api-对适配器-key-的冻结)
+Sub2API 还管理它配置的本地审计密钥 `ADAPTER_API_KEY`。核验版本收到 400 时不新增冻结并停止当前重试，收到 429 时冻结 1 分钟，收到 502 时冻结 10 秒。上游认证或权限失败仍映射为 502，因此即便适配器池中已有其他可用 Key，Sub2API 也可能暂时无法发起新审计。将重试次数设为 0 不会关闭冻结机制。[冻结逻辑与时长依据](docs/protocol-verification.md#sub2api-对适配器-key-的冻结)
 
 OpenAI 的请求/Token 限额按组织和项目等层级执行。同一组织或项目中的多个 Key 仍共享对应层级的限制，增加 Key 不会把共享限额按 Key 数倍增。[官方限额说明](https://developers.openai.com/api/docs/guides/rate-limits#how-do-these-rate-limits-work)
 
@@ -328,7 +329,9 @@ OpenAI 的请求/Token 限额按组织和项目等层级执行。同一组织或
 }
 ```
 
-缺失、重复、未知或空名称的答案，错误答案类型、任一拒绝 `refusal`、缺失/null/越界/非法概率、非法 JSON、缺失模型名，都会导致整次返回错误。不会补零或返回部分成功。
+- 对结构合法的上游响应，答案类型为 `"refusal"`，或 `refusal` 字段为非空白字符串或布尔值 `true` 时，适配器返回 400 `upstream_refusal`。响应顶层也可以用 `refusal` 表示整单拒答，这时允许省略答案列表。
+- 对 `predicate` 答案，缺少 `refusal` 或值为 `null`、空字符串、全空白字符串、布尔值 `false` 时，仍须验证答案名称、类型和概率。空字段不会使缺失或非法的概率通过校验。
+- 上游返回缺失、重复、未知或空名称的答案，或者答案类型、概率、模型、JSON 结构等不合法时，适配器返回协议错误。任何审核失败都不会补零或返回部分评分。
 
 ### `GET /healthz` 与 `GET /version`
 
@@ -352,12 +355,13 @@ OpenAI 的请求/Token 限额按组织和项目等层级执行。同一组织或
 
 | 场景 | HTTP 状态 |
 |---|---|
-| JSON、字段、模型或问题类型不合法 | 400 |
+| 客户端 JSON、字段、模型或问题类型不合法 | 400 |
+| 上游 HTTP 200，明确拒答，`upstream_refusal` | 400 |
 | 适配器鉴权失败 | 401 |
 | HTTP 方法错误 | 405 |
 | 请求体过大 | 413 |
 | 上游限流 | 429 |
-| 上游认证/权限错误、连接错误、无效响应、拒绝或重定向 | 502 |
+| 上游认证/权限错误、连接错误、无效响应或重定向 | 502 |
 | 本地并发达到上限 | 503 |
 | 全部上游 Key 被禁用或仍在冷却，`upstream_keys_unavailable` | 503 |
 | 上游请求超时 | 504 |
@@ -416,9 +420,10 @@ unset TEST_ADAPTER_KEY ADAPTER_IP
 |---|---|
 | Sub2API 无法解析 `decisions-adapter` | 两个容器是否在同一个实际 Docker 网络 |
 | 400 模型不匹配 | Sub2API 是否还保留默认 `jev-latest` |
+| 400 `upstream_refusal` | 进入管理页面的调用详情查看拒答来源、分类和上游请求 ID。它表示没有完整评分，无法据此认定输入违规。 |
 | 401 | Sub2API 填的是 `ADAPTER_API_KEY`，且与适配器配置一致 |
 | 502 且日志上游状态 401/403 | 根据 `key_1`、`key_2` ID 检查相应密钥/项目权限；401 可在修复后显式重新启用，403 冷却 10 分钟 |
-| 502 响应校验失败 | 上游是否确实支持 Decisions 协议，是否拒绝某个问题 |
+| 502 响应校验失败 | 检查 Decisions 响应中是否有缺失或非法的模型、答案、概率等字段。旧版的 502 `upstream_refusal` 记录保留原状态码。 |
 | 429 | 对应 Key 已冷却，查看 `Retry-After` 或默认冷却配置；当前请求不会自动换 Key 重试 |
 | 503，`upstream_keys_unavailable` | 池可能为空、全部手动停用、401 失败或冷却；有 `Retry-After` 时等待最早恢复，否则检查管理页面 |
 | 503，其他错误码 | 检查是否本地并发达到上限，结合上游承载能力调整并发和 Sub2API 调度 |
@@ -444,7 +449,16 @@ docker compose logs --tail=100 decisions-adapter
 docker compose logs -f decisions-adapter
 ```
 
-审计日志包括请求 ID、耗时、状态码、配置模型、问题数量、请求字节数、Token 用量和错误代码；上游提供安全格式的请求 ID 时也会记录。上游 Key 只以 `key_1`、`key_2` 等稳定 ID 及状态标识，不记录 Key 本身或末尾片段。持久化启用时，ID 会随状态文件保存；在线新增使用新的 ID，修改名字不改变 ID。
+日志和管理页面的调用详情包含两侧请求 ID、耗时、状态码、配置模型、问题数、请求字节数、Token 用量和固定错误代码。上游 Key 只以 `key_1`、`key_2` 等稳定 ID 及状态标识，不记录 Key 本身或末尾片段。v0.4.1 默认记录下列诊断元数据，不用开启 debug。
+
+| 字段 | 含义 |
+| --- | --- |
+| `upstream_request_id` | 上游返回且通过安全检查的请求 ID，未提供或未通过检查时为空 |
+| `answered_count` / `refusal_count` | 已获得有效评分的题数 / 明确拒答的题数。整单拒答不推算题数 |
+| `diagnostics` | 最多 16 条诊断，优先保留拒答。分类仅展示标准名，其他问题记为 `custom`，顶层拒答记为 `response` |
+| `usage_status` | `reported` 表示已取得有效用量，`missing` 表示缺失，`invalid` 表示未通过校验。未取得有效用量时不能从 0 推断没有消耗 |
+
+有诊断时，JSON 日志的 `diagnostics` 数组每项含 `category`、触发来源 `source`（`type` 或 `field`）、`field_type`、`field_empty`、`has_probability` 和 `refused`。`has_probability` 仅表示响应中有该字段。兼容空字段且评分合法时可能出现 `refused: false` 的诊断。上游 HTTP 200 中有效的用量也会在审计失败时计入统计。历史记录不会回填诊断或此前漏记的用量。
 
 不记录 API Key、敏感请求头、原始文本、审计规则全文或可能回显输入的上游错误正文。上游返回的模型字段在响应中保留；日志使用配置模型，避免把不受信任的上游字符串直接写入日志。
 
@@ -460,23 +474,29 @@ docker compose logs -f decisions-adapter
 | 小时汇总 | 最多 168 个小时；页面展示最近 24 个小时 |
 | 上游 401 失败状态、403/429 冷却 | 仅运行时；重启或显式重新启用后清除 |
 
-调用元数据包括请求 ID、Key ID、模型、状态码、耗时、Token、问题数、请求字节数及固定错误代码；不包含原始文本、审核指令、响应正文、IP 或真实 Key。**收到的审计文本和问题指令仍会发送到 `OPENAI_BASE_URL` 指定的服务**，默认是 OpenAI；其处理、保留和费用按所使用服务与账号设置执行。Sub2API 自己的审计日志/保留设置不由适配器控制。
+**收到的审计文本和问题指令仍会发送到 `OPENAI_BASE_URL` 指定的服务**，默认是 OpenAI。其处理、保留和费用按所使用服务与账号设置执行。Sub2API 自己的审计日志与保留设置独立于适配器。
 
 统计在内存更新后每 5 秒批量保存，优雅退出时再次保存；崩溃或断电可能丢失最后几秒尚未写入的统计。管理 CRUD 在原子文件替换前失败时不提交变更；若文件替换已经完成、但目录同步未能确认，会保留已提交结果并显示 `state_durability_uncertain`，后台继续尝试保存。页面出现持久化异常时，应先刷新确认当前结果，不要假定变更必定成功或必定失败。实现与测试见 [Key 管理器](internal/keyring/manager.go) 和 [持久化实现](internal/keyring/persistence.go)。
 
 ### 备份数据卷
 
-升级、迁移服务器前应同时备份 `.env`、Compose 和数据卷。下面示例通过短暂停止服务获得已落盘的副本；首次从 0.2 升级时还没有数据卷，只需先备份配置和旧镜像。
+升级、迁移前先备份 `.env`、Compose 和状态文件。以下命令适用于 Linux 主机上的默认部署，以 root 身份在原 Compose 目录执行。会短暂停止服务，使用 [`docker cp -a`](https://docs.docker.com/reference/cli/docker/container/cp/) 保留状态文件的 UID/GID。0.2 或更早版本没有数据卷，只需备份配置和旧镜像。
 
 ```bash
-BACKUP_DIR="./backup-$(date +%Y%m%d-%H%M%S)"
-umask 077
-mkdir -p "$BACKUP_DIR/data"
-cp .env "$BACKUP_DIR/env"
-cp docker-compose.yml "$BACKUP_DIR/docker-compose.yml"
-docker compose stop decisions-adapter
-docker cp decisions-adapter:/data/. "$BACKUP_DIR/data/"
-docker compose start decisions-adapter
+BACKUP_DIR="$(mktemp -d ../decisionadaptor-backup.XXXXXXXX)"
+(
+  set -eu
+  umask 077
+  test -n "$BACKUP_DIR"
+  mkdir "$BACKUP_DIR/data"
+  cp .env "$BACKUP_DIR/env"
+  cp docker-compose.yml "$BACKUP_DIR/docker-compose.yml"
+  docker compose stop decisions-adapter
+  trap 'docker compose start decisions-adapter' EXIT
+  docker cp -a decisions-adapter:/data/state.json "$BACKUP_DIR/data/state.json"
+  test -s "$BACKUP_DIR/data/state.json"
+  printf '备份目录 %s\n' "$BACKUP_DIR"
+)
 ```
 
 备份中含真实密钥，应保存在受保护的位置。恢复时停止服务，将备份的数据文件恢复到同一个专用卷，保证目录 UID/GID 为 `65532:65532`、权限 `0700`，状态文件为 `0600`，再启动。不要在服务运行中手动编辑状态文件。Docker named volume 的实际名称带 Compose 项目前缀，移动部署目录或更改项目名时应确认仍引用原来的卷。
@@ -487,17 +507,31 @@ docker compose start decisions-adapter
 
 ## 七、升级与回滚
 
-### 从 0.3.0 升级到 0.4.0
+### 从 0.4.0 升级到 0.4.1
 
-保留现有 `.env`、Compose 项目和 `adapter-data` 数据卷；先按上一章备份配置与数据。**数据文件格式不变，无需重新导入 OpenAI Key，也不要删除状态文件。**
+先按[备份数据卷](#备份数据卷)保存配置和旧版 `state.json`，记下备份目录。**v0.4.1 能读取旧记录，v0.4.0 会拒绝含新增字段的状态文件。** 恢复旧镜像前须先恢复对应备份。备份未成功时先排查原因。
+
+在现有 `.env` 中仅更新 `ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.1`，保留现有项目、网络、Caddy 路径和数据卷，无需重新导入上游 Key。确认版本已发布后执行以下命令。
+
+```bash
+docker compose pull decisions-adapter
+docker compose up -d --no-build decisions-adapter
+docker compose exec -T decisions-adapter /adapter healthcheck
+```
+
+从 Sub2API 管理菜单重新打开页面，检查版本和 Key 列表。只有升级后新发生的拒答才应显示 400 和诊断信息。旧版已触发的入口 Key 冻结由 Sub2API 自己到期解除。
+
+### 从 0.3.0 升级到 0.4.1
+
+保留现有 `.env`、Compose 项目和 `adapter-data` 数据卷，先按上一章备份配置与数据。新版本能读取已有状态，无需重新导入 OpenAI Key。
 
 1. 从已有 `.env` 删除旧 `ADMIN_API_KEY`。v0.4 不再识别它，也不会要求用户输入新的管理密码。
-2. 将 `ADAPTER_IMAGE` 改为 `ghcr.io/coderdoubleflower/decisionadaptor:0.4.0`。
+2. 将 `ADAPTER_IMAGE` 改为 `ghcr.io/coderdoubleflower/decisionadaptor:0.4.1`。
 3. 加入适配器可访问的 `SUB2API_BASE_URL` 与身份超时。保留原 `ADAPTER_API_KEY`、`DATA_DIR`、网络、模型、上游地址和代理配置。
 4. 核对前文的真实客户端 IP/UA 转发与可信代理条件。已有正确的 Caddy 同源路径与管理员菜单可以继续使用。
 
 ```dotenv
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.0
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.1
 SUB2API_BASE_URL=http://sub2api:8080
 SUB2API_AUTH_TIMEOUT_MS=3000
 DATA_DIR=/data
@@ -517,14 +551,14 @@ docker compose logs --tail=100 decisions-adapter
 
 ### 从 0.2.0 或更早版本升级
 
-这些版本还没有管理数据卷。先备份当前 `.env`、Compose 和镜像，再下载 v0.4.0 的新 Compose，它包含专用卷和本机端口映射：
+这些版本还没有管理数据卷。先备份当前 `.env`、Compose 和镜像，再下载 v0.4.1 的新 Compose，它包含专用卷和本机端口映射：
 
 ```bash
 cp .env .env.before-0.4
 cp docker-compose.yml docker-compose.yml.before-0.4
 chmod 600 .env.before-0.4
 curl --fail --location --output docker-compose.yml \
-  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.0/docker-compose.yml
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.1/docker-compose.yml
 ```
 
 不要下载新模板覆盖 `.env` 中的真实凭据。在原配置中加入上述 Sub2API 登录配置与 `DATA_DIR=/data`，保留原单/多 Key 环境变量作为首次导入种子，以及原 `ADAPTER_API_KEY`、网络、模型和代理。首次启动会创建状态文件并导入；以后以数据卷中的列表为准，包括主动清空后的空池。按上一节拉取启动，再配置 Caddy 子路径与管理员自定义菜单。
@@ -556,9 +590,29 @@ docker compose exec -T decisions-adapter /adapter healthcheck
 
 ### 回滚镜像
 
-**回滚到 0.3.0 会恢复旧的独立管理密钥登录。** 保留数据卷，在 `.env` 中恢复备份的 `ADMIN_API_KEY`；该版本不使用 `SUB2API_BASE_URL` 做自动登录。0.3 与 0.4 的状态文件格式兼容，不需要重新导入上游 Key。恢复旧版后从父页面重新打开，管理卡片会要求旧的独立口令。
+**从 0.4.1 回退至 0.4.0 或 0.3.0** 时，要匹配旧版的[严格字段检查](https://github.com/CoderDoubleflower/DecisionAdaptor/blob/v0.4.0/internal/keyring/persistence.go#L83-L94)。恢复备份会撤销备份之后的密钥和统计变更，包括可能重新启用期间已停用或删除的 Key。先核对变更，另存当前状态，再恢复目标版本的备份。以下示例适用于上文的默认 root 部署，在原目录执行，将目录名换成实际值。
 
-将 `.env` 中的 `ADAPTER_IMAGE` 改为 `decisionadaptor:rollback`。如果升级也修改了 Compose 或环境配置，先恢复匹配的备份，然后设置该回滚镜像名。执行：
+```bash
+(
+  set -eu
+  umask 077
+  OLD_BACKUP=../decisionadaptor-backup.XXXXXXXX
+  test -s "$OLD_BACKUP/data/state.json"
+  test -s "$OLD_BACKUP/env"
+  test -s "$OLD_BACKUP/docker-compose.yml"
+  docker compose stop decisions-adapter
+  docker cp -a "$OLD_BACKUP/data/state.json" decisions-adapter:/data/state.json
+  cp "$OLD_BACKUP/env" .env
+  chmod 600 .env
+  cp "$OLD_BACKUP/docker-compose.yml" docker-compose.yml
+  docker compose up -d --no-build decisions-adapter
+  docker compose exec -T decisions-adapter /adapter healthcheck
+)
+```
+
+恢复的配置应固定目标版本的镜像。回滚到 0.3.0 会恢复独立管理密钥登录，需要原 `ADMIN_API_KEY`，该版本不使用 `SUB2API_BASE_URL` 自动登录。仅在 0.3.0 与 0.4.0 之间切换时，状态格式兼容。
+
+如目标版本已在本地标记为 `decisionadaptor:rollback`，也可在恢复兼容的状态文件及配置后，将 `.env` 中的 `ADAPTER_IMAGE` 改为 `decisionadaptor:rollback`，再执行下列命令。
 
 ```bash
 docker compose up -d --no-build --pull never
@@ -569,7 +623,7 @@ docker compose exec -T decisions-adapter /adapter healthcheck
 
 回滚到 0.1.0 时只识别 `OPENAI_API_KEY`，必须恢复单 Key 配置。所有回滚都保持 Sub2API 与适配器的 `ADAPTER_API_KEY` 一致，并保留 0.3 数据卷，不运行删卷命令；以后恢复 0.3 时会重新使用该卷中保存的列表。
 
-也可以直接改回已知可用的旧版本标签或 digest，再拉取和启动：
+确认配置与状态文件均兼容后，也可以改回已知可用的旧版本标签或 digest，再拉取和启动。
 
 ```bash
 docker compose pull
@@ -631,11 +685,11 @@ CI 在分支提交和 PR 上运行 Go 1.26/1.27 测试、race、vet、格式检�
 仓库维护者确认版本已准备好后，可执行例如：
 
 ```bash
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
-也可以从准备好的提交创建 `release/v0.4.0` 发布分支。工作流会使用该提交构建镜像，并在创建 Release 时生成对应的 `v0.4.0` 标签；如果标签已存在，分支发布会停止，避免重复发布该版本。
+也可以从准备好的提交创建 `release/v0.4.1` 发布分支。工作流会使用该提交构建镜像，并在创建 Release 时生成对应的 `v0.4.1` 标签；如果标签已存在，分支发布会停止，避免重复发布该版本。
 
 以上操作会触发实际发布；仅创建源码或推送普通分支不会发布镜像。工作流使用仓库的 `GITHUB_TOKEN`，不需要把 OpenAI API Key 放到 GitHub Secrets 中。
 
