@@ -53,7 +53,7 @@ func New(cfg config.Config) *Client {
 		// Preserve callers that construct the original single-key Config.
 		keys = []string{cfg.OpenAIAPIKey}
 	}
-	forbidden := []string{cfg.AdapterAPIKey, cfg.AdminAPIKey}
+	forbidden := []string{cfg.AdapterAPIKey}
 	manager, err := keyring.Open(keyring.Options{
 		InitialKeys: keys, ForbiddenKeys: forbidden, Cooldown: cfg.OpenAIKeyCooldown,
 	})
@@ -70,7 +70,7 @@ func New(cfg config.Config) *Client {
 // The caller opens and validates the persistent manager before serving HTTP.
 func NewWithManager(cfg config.Config, manager *keyring.Manager) *Client {
 	secrets := append([]string(nil), cfg.OpenAIAPIKeys...)
-	secrets = append(secrets, cfg.AdapterAPIKey, cfg.AdminAPIKey, cfg.OpenAIAPIKey)
+	secrets = append(secrets, cfg.AdapterAPIKey, cfg.OpenAIAPIKey)
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{

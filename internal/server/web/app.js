@@ -1,9 +1,16 @@
 "use strict";
 
 (() => {
-  // Sub2API appends its own credentials to custom-page URLs. Only use theme;
-  // discard every query/hash value before any administration API request.
-  const theme = new URLSearchParams(window.location.search).get("theme");
+  // Capture the one-time page bootstrap token in memory, then remove all
+  // identity parameters before making any API request. The server, not this
+  // page or the query user_id, decides whether the token belongs to an admin.
+  const bootstrap = (() => {
+    const query = new URLSearchParams(window.location.search);
+    const tokens = query.getAll("token");
+    const valid = tokens.length === 1 && /^[\x21-\x7e]{1,8192}$/.test(tokens[0]);
+    return { token: valid ? tokens[0] : "", invalid: tokens.length > 0 && !valid, theme: query.get("theme") };
+  })();
+  const theme = bootstrap.theme;
   if (theme === "light" || theme === "dark") {
     document.documentElement.dataset.theme = theme;
   } else {
@@ -17,7 +24,13 @@
   const $ = (id) => document.getElementById(id);
   const PAGE_SIZE = 20;
   const REFRESH_MS = 10000;
-  const STORAGE_KEY = "decisionadaptor.admin:" + window.location.pathname;
+  // Remove the v0.3 credential for this path without reading or reusing it.
+  // Sub2API tokens are never persisted in sessionStorage or localStorage.
+  try {
+    sessionStorage.removeItem("decisionadaptor.admin:" + window.location.pathname);
+  } catch (_) {
+    // Storage may be disabled in an embedded page; memory-only auth still works.
+  }
   const SVG_NS = "http://www.w3.org/2000/svg";
   const integerFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
   const compactFormat = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
@@ -26,7 +39,7 @@
   const hourFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
   const state = {
-    adminKey: "",
+    token: bootstrap.token,
     authenticated: false,
     epoch: 0,
     snapshot: null,
@@ -47,22 +60,21 @@
     detailOpener: null,
     recordsPending: false,
     noticeTimer: null,
-    storageAvailable: true,
   };
+  bootstrap.token = "";
 
   const errorMessages = {
-    unauthorized: "管理密钥无效或已失效，请重新输入 ADMIN_API_KEY。",
-    invalid_api_key: "管理密钥无效，请检查 ADMIN_API_KEY。",
-    invalid_admin_key: "管理密钥无效，请检查 ADMIN_API_KEY。",
-    admin_unauthorized: "管理密钥无效或已失效，请重新输入 ADMIN_API_KEY。",
-    admin_disabled: "管理功能尚未启用，请在服务端配置 ADMIN_API_KEY。",
-    forbidden: "此操作被拒绝，请检查管理入口配置。",
+    invalid_sub2api_token: "Sub2API 登录已失效或令牌无效。请重新登录 Sub2API 后，从管理员自定义页面重新打开审核管理。",
+    sub2api_context_mismatch: "当前请求的登录上下文与 Sub2API 会话不一致。请从 Sub2API 重新打开；若仍出现此提示，请管理员检查客户端 IP 与 User-Agent 的代理转发配置。",
+    sub2api_admin_required: "仅 Sub2API 管理员可以访问此页面。请使用管理员账号登录后重新打开。",
+    sub2api_auth_unavailable: "暂时无法向 Sub2API 验证身份，请稍后重试。",
+    forbidden: "此操作被拒绝，请检查当前管理员权限。",
     invalid_request: "提交内容不符合要求，请检查名称和密钥。",
     invalid_management_request: "提交内容不符合要求，请检查名称和密钥。",
     invalid_json: "请求格式无效，请刷新页面后重试。",
     json_required: "管理接口要求 JSON 请求，请刷新页面后重试。",
     invalid_key: "密钥格式无效。请使用不含空白的有效密钥。",
-    invalid_upstream_key: "密钥格式无效，或与适配器密钥、管理密钥重复。",
+    invalid_upstream_key: "密钥格式无效，或与适配器密钥重复。",
     invalid_key_name: "名称无效。请填写有效名称，不要包含密钥内容。",
     invalid_name: "名称无效。请填写有效名称，不要包含密钥内容。",
     duplicate_key: "这把密钥已经存在，无需重复添加。",
@@ -146,7 +158,8 @@
   }
 
   function errorText(error, mutation = false) {
-    if (error.status === 401) return errorMessages.unauthorized;
+    if (error.status === 401) return error.code === "sub2api_context_mismatch" ? errorMessages.sub2api_context_mismatch : errorMessages.invalid_sub2api_token;
+    if (error.status === 403) return errorMessages.sub2api_admin_required;
     if (error.code === "timeout") return mutation ? "操作超时，结果尚未确认。请刷新列表确认后再操作。" : "读取数据超时，请检查服务连接后重试。";
     if (error.code === "network_error") return mutation ? "连接中断，操作结果尚未确认。请刷新列表确认后再操作。" : "无法连接管理接口，请检查网络和服务状态。";
     if (error.code === "invalid_response") return "管理接口返回了无法识别的数据，请检查 Caddy 路径和服务版本。";
@@ -172,22 +185,10 @@
     state.noticeTimer = window.setTimeout(() => showMessage("notice-banner", ""), 10000);
   }
 
-  function readStoredKey() {
+  function canReopenFromParent() {
     try {
-      return sessionStorage.getItem(STORAGE_KEY) || "";
+      return window.parent !== window && window.parent.location.origin === window.location.origin;
     } catch (_) {
-      state.storageAvailable = false;
-      return "";
-    }
-  }
-
-  function rememberKey(value) {
-    try {
-      if (value) sessionStorage.setItem(STORAGE_KEY, value);
-      else sessionStorage.removeItem(STORAGE_KEY);
-      return true;
-    } catch (_) {
-      state.storageAvailable = false;
       return false;
     }
   }
@@ -195,7 +196,7 @@
   async function api(path, options = {}) {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15000);
-    const headers = { Accept: "application/json", Authorization: "Bearer " + state.adminKey };
+    const headers = { Accept: "application/json", Authorization: "Bearer " + state.token };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     try {
       const response = await fetch(path, {
@@ -213,7 +214,7 @@
       try {
         body = await response.json();
       } catch (_) {
-        throw { status: response.status, code: response.status === 401 ? "unauthorized" : "invalid_response" };
+        throw { status: response.status, code: response.status === 401 ? "invalid_sub2api_token" : "invalid_response" };
       }
       if (!response.ok) {
         // Never surface an arbitrary response message; display known safe codes.
@@ -238,24 +239,31 @@
     return value;
   }
 
-  function setLoginPending(pending) {
-    $("login-submit").disabled = pending;
-    $("admin-key").disabled = pending;
-    text($("login-submit"), pending ? "正在验证…" : "进入管理");
-    $("login-form").setAttribute("aria-busy", String(pending));
+  function showAuthView({ title, description, error = "", pending = false, retry = false, focus = false }) {
+    $("login-view").hidden = false;
+    $("dashboard-view").hidden = true;
+    $("skip-link").setAttribute("href", "#login-view");
+    $("login-view").setAttribute("aria-busy", String(pending));
+    text($("login-title"), title);
+    text($("auth-description"), description);
+    showMessage("login-error", error);
+    $("auth-retry-button").hidden = !(retry && state.token);
+    $("auth-retry-button").disabled = pending;
+    $("auth-return-button").hidden = !canReopenFromParent();
+    $("auth-return-button").disabled = pending;
+    if (focus) {
+      const target = !$("auth-retry-button").hidden ? $("auth-retry-button") : !$("auth-return-button").hidden ? $("auth-return-button") : $("login-title");
+      target.focus({ preventScroll: true });
+    }
   }
 
-  async function login(value) {
-    if (typeof value !== "string" || !/^[\x21-\x7e]{32,4096}$/.test(value)) {
-      rememberKey("");
-      showMessage("login-error", "管理密钥须为 32–4096 个可打印 ASCII 字符，可使用英文字母、数字和英文标点，不含空格或换行。");
-      $("admin-key").focus({ preventScroll: true });
+  async function authenticate() {
+    if (!state.token) {
+      showAuthView({ title: "请从 Sub2API 进入", description: "请从 Sub2API 管理员后台的自定义页面打开审核管理。直接刷新本页不会保留登录令牌。" });
       return;
     }
     const epoch = ++state.epoch;
-    state.adminKey = value;
-    showMessage("login-error", "");
-    setLoginPending(true);
+    showAuthView({ title: "正在验证管理员身份", description: "正在通过 Sub2API 验证当前登录，无需额外的管理密码。", pending: true });
     try {
       const snapshot = validateSnapshot(await api("api/state"));
       if (epoch !== state.epoch) return;
@@ -263,37 +271,24 @@
       state.networkFailed = false;
       state.snapshot = snapshot;
       state.lastFetchedAt = new Date();
-      rememberKey(value);
-      $("admin-key").value = "";
       $("login-view").hidden = true;
+      $("login-view").setAttribute("aria-busy", "false");
       $("dashboard-view").hidden = false;
       $("skip-link").setAttribute("href", "#main-content");
       renderSnapshot();
-      if (!state.storageAvailable) notice("浏览器不允许标签页存储，管理密钥仅保存在当前页面内存中。刷新后需重新输入。");
       $("main-content").focus({ preventScroll: true });
       scheduleRefresh();
     } catch (error) {
       if (epoch !== state.epoch) return;
-      state.authenticated = false;
-      state.snapshot = null;
-      state.adminKey = "";
-      rememberKey("");
-      showMessage("login-error", errorText(error));
-      $("login-view").hidden = false;
-      $("dashboard-view").hidden = true;
-    } finally {
-      if (epoch === state.epoch) {
-        setLoginPending(false);
-        if (!state.authenticated) $("admin-key").focus({ preventScroll: true });
-      }
+      if (handleAuthFailure(error)) return;
+      endSession({ clearToken: false, title: "暂时无法进入管理", description: "尚未取得管理数据。可以重试验证，或从 Sub2API 重新打开。", error: errorText(error), retry: true });
     }
   }
 
-  function logout(message = "") {
+  function endSession({ clearToken = true, title = "管理会话已结束", description = "本页已清除登录信息。你仍可从 Sub2API 管理员自定义页面重新进入；此操作不会退出 Sub2API。", error = "", retry = false } = {}) {
     ++state.epoch;
     state.authenticated = false;
-    state.adminKey = "";
-    rememberKey("");
+    if (clearToken) state.token = "";
     clearTimeout(state.timer);
     clearTimeout(state.noticeTimer);
     state.snapshot = null;
@@ -306,18 +301,31 @@
     state.filterResult = "";
     $("key-list").replaceChildren();
     $("records-body").replaceChildren();
+    const allKeys = element("option", "", "全部密钥");
+    allKeys.value = "";
+    $("key-filter").replaceChildren(allKeys);
+    $("call-details").replaceChildren();
+    $("trend-chart").replaceChildren();
+    for (const id of ["metric-requests", "metric-request-detail", "metric-success", "metric-duration", "metric-tokens", "metric-token-detail", "version-label", "model-label"]) text($(id), "—");
     $("result-filter").value = "";
     $("key-form").reset();
-    $("admin-key").value = "";
     if ($("key-dialog").open) $("key-dialog").close();
     if ($("detail-dialog").open) $("detail-dialog").close();
-    $("dashboard-view").hidden = true;
-    $("login-view").hidden = false;
-    $("skip-link").setAttribute("href", "#login-view");
     ["network-banner", "persistence-banner", "notice-banner"].forEach((id) => showMessage(id, ""));
-    showMessage("login-error", message);
-    setLoginPending(false);
-    $("admin-key").focus({ preventScroll: true });
+    showAuthView({ title, description, error, retry, focus: true });
+  }
+
+  function handleAuthFailure(error) {
+    if (error.status === 401 || error.status === 403) {
+      const title = error.status === 403 ? "需要管理员权限" : error.code === "sub2api_context_mismatch" ? "登录上下文不一致" : "请重新登录 Sub2API";
+      endSession({ title, description: "请在 Sub2API 中确认登录状态，再从管理员自定义页面重新打开。", error: errorText(error) });
+      return true;
+    }
+    if (error.code === "sub2api_auth_unavailable") {
+      endSession({ clearToken: false, title: "身份验证暂时不可用", description: "可以稍后重试，或从 Sub2API 重新打开。", error: errorText(error), retry: true });
+      return true;
+    }
+    return false;
   }
 
   function updateRefreshControls() {
@@ -356,10 +364,7 @@
         if (manual) announce("调用数据已更新。");
       } catch (error) {
         if (epoch !== state.epoch) return;
-        if (error.status === 401) {
-          logout(errorMessages.unauthorized);
-          return;
-        }
+        if (handleAuthFailure(error)) return;
         state.networkFailed = true;
         showMessage("network-banner", errorText(error) + " 当前保留上次成功读取的数据。" + (state.paused ? "" : "将继续自动尝试。"));
       } finally {
@@ -711,10 +716,7 @@
       if (epoch === state.epoch && state.authenticated) await refreshState();
     } catch (error) {
       if (epoch !== state.epoch) return;
-      if (error.status === 401) {
-        logout(errorMessages.unauthorized);
-        return;
-      }
+      if (handleAuthFailure(error)) return;
       const message = errorText(error, true);
       if (context && state.dialogContext === context && $("key-dialog").open) {
         showMessage("key-form-error", message);
@@ -767,12 +769,21 @@
     $("detail-dialog-done").focus();
   }
 
-  $("login-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-    login($("admin-key").value);
+  $("auth-retry-button").addEventListener("click", () => authenticate());
+  $("auth-return-button").addEventListener("click", () => {
+    if (canReopenFromParent()) {
+      try {
+        // Use the real same-origin parent; query src_url is never a redirect.
+        window.parent.location.reload();
+        return;
+      } catch (_) {
+        // A restrictive embedding policy may forbid parent navigation.
+      }
+    }
+    showMessage("login-error", "请返回 Sub2API 管理员后台，重新打开审核管理自定义页面。");
   });
 
-  $("logout-button").addEventListener("click", () => logout());
+  $("logout-button").addEventListener("click", () => endSession());
   $("refresh-button").addEventListener("click", () => refreshState(true));
   $("auto-refresh-button").addEventListener("click", () => {
     state.paused = !state.paused;
@@ -872,6 +883,9 @@
       if (state.recordsPending && !$("records-body").contains(document.activeElement)) renderRecords();
     }, 0);
   });
-  const storedKey = readStoredKey();
-  if (storedKey) login(storedKey);
+  if (bootstrap.invalid) {
+    showAuthView({ title: "登录信息无效", description: "入口中的登录信息不完整或格式不正确，请从 Sub2API 管理员自定义页面重新打开。" });
+  } else {
+    authenticate();
+  }
 })();

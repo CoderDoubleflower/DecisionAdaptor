@@ -93,6 +93,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,[t
 #main-content:focus {
   outline:none;
 }
+#login-title:focus {
+  outline:none;
+}
 input,select {
   min-height:44px;
   color:var(--text);
@@ -316,6 +319,14 @@ a {
 }
 .login-card .button-wide {
   margin-top:20px;
+}
+.auth-actions {
+  display:grid;
+  gap:10px;
+  margin-top:20px;
+}
+.auth-actions .button-wide {
+  margin-top:0;
 }
 .login-footnote {
   font-size:12px;

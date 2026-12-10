@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	version   = "0.3.0-dev"
+	version   = "0.4.0-dev"
 	commit    = "unknown"
 	buildTime = "unknown"
 )
@@ -72,7 +72,7 @@ func run() int {
 		statePath = filepath.Join(cfg.DataDir, "state.json")
 	}
 	manager, err := keyring.Open(keyring.Options{Path: statePath, InitialKeys: cfg.OpenAIAPIKeys,
-		ForbiddenKeys: []string{cfg.AdapterAPIKey, cfg.AdminAPIKey}, Cooldown: cfg.OpenAIKeyCooldown})
+		ForbiddenKeys: []string{cfg.AdapterAPIKey}, Cooldown: cfg.OpenAIKeyCooldown})
 	if err != nil {
 		logger.Error("Could not initialize the key store; check data directory permissions and saved state", "error_code", "key_store_failed")
 		return 1
@@ -100,7 +100,7 @@ func run() int {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(listener) }()
 	logger.Info("Adapter started", "version", version, "commit", commit, "listen_addr", cfg.ListenAddr, "model", cfg.OpenAIModel,
-		"upstream_key_count", len(manager.Snapshot().Keys), "upstream_key_selection", "availability", "management_enabled", cfg.AdminAPIKey != "")
+		"upstream_key_count", len(manager.Snapshot().Keys), "upstream_key_selection", "availability", "management_enabled", cfg.Sub2APIBaseURL != "")
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {

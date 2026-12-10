@@ -20,9 +20,11 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from admin_fixture import (ADAPTER_KEY, ADMIN_KEY, AUDIT_RULE, AUDIT_TEXT,
+from admin_fixture import (ADAPTER_KEY, AUDIT_RULE, AUDIT_TEXT,
                            AUTH_FAILURE_INPUT, Fixture, MODEL, PREFIX,
-                           RATE_LIMIT_INPUT, SUB2_TOKEN, UPSTREAM_KEYS, request_json)
+                           RATE_LIMIT_INPUT, SUB2_BAD_TOKEN, SUB2_EXPIRED_TOKEN,
+                           SUB2_FORGED_ROLE_TOKEN, SUB2_INACTIVE_TOKEN, SUB2_RENEWED_TOKEN,
+                           SUB2_TOKEN, SUB2_USER_TOKEN, UPSTREAM_KEYS, embedded_path, request_json)
 
 
 NAME_WITH_HTML = '试验 <img src=x onerror=window.fixtureXSS=1> & "A"'
@@ -49,10 +51,11 @@ def assert_no_overflow(frame):
           "The document overflows horizontally: " + json.dumps(dimensions))
 
 
-def login(frame, token=ADMIN_KEY):
-    frame.locator("#admin-key").fill(token)
-    frame.locator("#login-submit").click()
-    expect(frame.locator("#dashboard-view")).to_be_visible()
+def assert_memory_only(frame):
+    check(frame.locator("html").evaluate("() => sessionStorage.length === 0 && localStorage.length === 0"),
+          "The page persisted a Sub2API session in browser storage")
+    check(frame.locator("html").evaluate("() => !location.hash && !new URLSearchParams(location.search).has('token')"),
+          "The page retained a session token in its URL")
 
 
 def detail_values(page):
@@ -67,34 +70,44 @@ def detail_values(page):
 
 def exercise(page, context, fixture, output, diagnostics):
     base = fixture.base_url
-    destination = base + PREFIX + "/admin?theme=light&token=" + SUB2_TOKEN + "&user_id=42#private"
+    destination = base + PREFIX + "/admin/?theme=light&user_id=1&role=admin#private"
     response = page.goto(destination)
     expect(page.locator("#login-view")).to_be_visible()
     expect(page).to_have_url(base + PREFIX + "/admin/?theme=light")
-    check(response is not None and response.status == 200, "The prefix redirect must resolve to HTML")
+    check(response is not None and response.status == 200, "The management page must serve HTML")
     csp = response.headers.get("content-security-policy", "")
     check("frame-ancestors 'self'" in csp and "script-src 'self'" in csp and "'unsafe-inline'" not in csp,
           "The test must run with the real management CSP")
     check(response.headers.get("x-frame-options") == "SAMEORIGIN", "Same-origin embedding protection missing")
     expect(page.locator("#dashboard-view")).to_be_hidden()
     check(not any(item["path"].startswith(PREFIX + "/admin/api/") for item in diagnostics["requests"]),
-          "A Sub2API query token must not initiate management authentication")
-    request_json(base, PREFIX + "/admin/api/state?token=" + ADMIN_KEY, expected=401)
+          "Untrusted role/user_id parameters initiated management authentication")
+    expect(page.locator("#login-view")).to_contain_text("Sub2API")
+    expect(page.locator("#admin-key, #login-form, #login-submit")).to_have_count(0)
+    request_json(base, PREFIX + "/admin/api/state?token=" + SUB2_TOKEN + "&role=admin&user_id=1", expected=401)
     request_json(base, PREFIX + "/admin/api/state", token=ADAPTER_KEY, expected=401)
-    page.locator("#admin-key").fill(SUB2_TOKEN)
-    page.locator("#admin-key").press("Tab")
-    expect(page.locator("#login-submit")).to_be_focused()
-    page.keyboard.press("Enter")
-    expect(page.locator("#login-error")).to_be_visible()
-    expect(page.locator("#dashboard-view")).to_be_hidden()
-    expect(page.locator("#admin-key")).to_be_focused()
+    assert_memory_only(page)
+    for label, token, expected_status in (("ordinary user", SUB2_USER_TOKEN, 403),
+                                           ("forged admin claim", SUB2_FORGED_ROLE_TOKEN, 403),
+                                           ("expired JWT", SUB2_EXPIRED_TOKEN, 401),
+                                           ("invalid signature", SUB2_BAD_TOKEN, 401),
+                                           ("inactive user", SUB2_INACTIVE_TOKEN, 401)):
+        with page.expect_response(lambda response: urlsplit(response.url).path == PREFIX + "/admin/api/state") as result:
+            page.goto(base + embedded_path(token))
+        check(result.value.status == expected_status, label + " received the wrong authorization result")
+        expect(page.locator("#login-error")).to_be_visible()
+        expect(page.locator("#dashboard-view")).to_be_hidden()
+        assert_memory_only(page)
+        expect(page).to_have_url(base + PREFIX + "/admin/?theme=light")
     check(fixture.state()["totals"]["requests"] == 0, "Failed management login must not count as an audit")
-    login(page)
+    page.goto(base + embedded_path(slash=False) + "#private")
+    expect(page.locator("#dashboard-view")).to_be_visible()
+    expect(page).to_have_url(base + PREFIX + "/admin/?theme=light")
     expect(page.locator("#main-content")).to_be_focused()
     expect(page.locator("#key-count")).to_have_text("3")
     expect(page.locator("#metric-requests")).to_have_text("0")
-    expect(page.locator("#admin-key")).to_have_value("")
-    diagnostics["checks"].append("prefix redirect, query credential isolation, wrong/right login, keyboard focus, real CSP")
+    assert_memory_only(page)
+    diagnostics["checks"].append("passwordless query-token login, online role/status/signature/expiry checks, fake role isolation, URL cleanup, memory-only token, real CSP")
 
     # Native dialog keyboard operation and focus restoration, before mutations.
     page.locator("#add-key-button").click()
@@ -187,22 +200,23 @@ def exercise(page, context, fixture, output, diagnostics):
     check(snapshot["totals"]["requests"] == 5 and snapshot["totals"]["successes"] == 3,
           "Management polling or CRUD changed audit totals")
     serialized = json.dumps(snapshot)
-    for private in [ADMIN_KEY, ADAPTER_KEY, *UPSTREAM_KEYS, ADDED_KEY, AUDIT_TEXT, AUDIT_RULE]:
+    for private in [SUB2_TOKEN, SUB2_RENEWED_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, ADDED_KEY, AUDIT_TEXT, AUDIT_RULE]:
         check(private not in serialized, "A credential or audit text leaked into management metadata")
     (output / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
     diagnostics["checks"].append("real automatic/manual refresh and pause, filters, 200/429/401 state, real call details, private metadata")
 
-    # Existing session state is reused after navigation; query-selected theme must
-    # work at both widths, with real layout measurements rather than CSS guesses.
+    # Each navigation receives a fresh parent handoff: no browser storage is used.
+    # Themes must work at both widths with actual layout measurements.
     for width, height in ((1440, 1000), (375, 812)):
         page.set_viewport_size({"width": width, "height": height})
         for theme in ("light", "dark"):
-            page.goto(base + PREFIX + "/admin/?theme=" + theme)
+            page.goto(base + embedded_path(theme=theme))
             expect(page.locator("#dashboard-view")).to_be_visible()
             expect(page.locator("html")).to_have_attribute("data-theme", theme)
             expect(page.locator("#metric-requests")).to_have_text("5")
             page.evaluate("document.fonts.ready")
             assert_no_overflow(page)
+            assert_memory_only(page)
             page.screenshot(path=str(output / f"dashboard-{width}-{theme}.png"), full_page=True)
 
     # Reproduce Sub2API's same-origin iframe, including its added URL parameters.
@@ -218,18 +232,63 @@ def exercise(page, context, fixture, output, diagnostics):
     page.set_viewport_size({"width": 375, "height": 812})
     assert_no_overflow(frame)
     page.screenshot(path=str(output / "iframe-375-dark.png"), full_page=True)
+
+    # Changes to the real identity backend must affect the very next request.
+    frame.locator("#auto-refresh-button").click()
+    expect(frame.locator("#auto-refresh-button")).to_have_attribute("aria-pressed", "true")
+    fixture.auth.set_user(1, role="user")
+    try:
+        with page.expect_response(lambda response: urlsplit(response.url).path == PREFIX + "/admin/api/state") as result:
+            frame.locator("#refresh-button").click()
+        check(result.value.status == 403, "Admin demotion was hidden by an authorization cache")
+        expect(frame.locator("#login-error")).to_be_visible()
+        expect(frame.locator("#dashboard-view")).to_be_hidden()
+        assert_memory_only(frame)
+    finally:
+        fixture.auth.set_user(1, role="admin")
+
+    # Sub2API's computed iframe src changes when its auth store rotates the token.
+    # Replace src from the parent, rather than exposing storage or a new message API.
+    page.locator("#admin-frame").evaluate("(frame, source) => { frame.src = source; }",
+                                          embedded_path(SUB2_RENEWED_TOKEN, "dark"))
+    expect(frame.locator("#dashboard-view")).to_be_visible()
+    with fixture.auth.lock:
+        check(fixture.auth.calls[-1]["session"] == "fixture-renewed-session",
+              "The iframe did not validate the parent's renewed token")
+    assert_memory_only(frame)
+
+    frame.locator("#auto-refresh-button").click()
+    expect(frame.locator("#auto-refresh-button")).to_have_attribute("aria-pressed", "true")
+    fixture.auth.set_user(1, status="disabled")
+    try:
+        with page.expect_response(lambda response: urlsplit(response.url).path == PREFIX + "/admin/api/state") as result:
+            frame.locator("#refresh-button").click()
+        check(result.value.status == 401, "Session invalidation did not clear the active management session")
+        expect(frame.locator("#login-view")).to_be_visible()
+        expect(frame.locator("#dashboard-view")).to_be_hidden()
+        assert_memory_only(frame)
+    finally:
+        fixture.auth.set_user(1, status="active")
+    frame.locator("#auth-return-button").click()
+    frame = page.frame_locator("#admin-frame")
+    expect(frame.locator("#dashboard-view")).to_be_visible()
+
     frame.locator("#logout-button").click()
     expect(frame.locator("#login-view")).to_be_visible()
-    expect(frame.locator("#admin-key")).to_be_focused()
-    check(frame.locator("html").evaluate("() => sessionStorage.length") == 0,
-          "Logout left management credentials in tab storage")
+    assert_memory_only(frame)
+    expect(frame.locator("#auth-return-button")).to_be_visible()
+    page.goto(base + embedded_path(theme="light"))
+    expect(page.locator("#dashboard-view")).to_be_visible()
+    before_reload = fixture.auth.count()
     page.reload()
-    expect(page.frame_locator("#admin-frame").locator("#login-view")).to_be_visible()
-    page.goto(base + PREFIX + "/admin/?theme=light")
     expect(page.locator("#login-view")).to_be_visible()
+    expect(page.locator("#login-view")).to_contain_text("Sub2API")
+    expect(page.locator("#dashboard-view")).to_be_hidden()
+    check(fixture.auth.count() == before_reload, "Standalone reload recovered an old session outside memory")
+    assert_memory_only(page)
     assert_no_overflow(page)
-    page.screenshot(path=str(output / "login-375-light.png"), full_page=True)
-    diagnostics["checks"].append("375/1440 light/dark screenshots, no horizontal overflow, same-origin iframe, logout/session clearing")
+    page.screenshot(path=str(output / "open-from-sub2api-375-light.png"), full_page=True)
+    diagnostics["checks"].append("375/1440 light/dark screenshots, iframe, immediate demotion and invalidation, parent token renewal, logout, standalone reload requires Sub2API")
 
     for request in diagnostics["requests"]:
         if request["resource_type"] in ("fetch", "xhr"):
@@ -238,6 +297,7 @@ def exercise(page, context, fixture, output, diagnostics):
     check(not diagnostics["external_requests"], "The management UI requested an external resource")
     check(not diagnostics["errors"], "Unexpected browser console/page errors: " + json.dumps(diagnostics["errors"]))
     check(not diagnostics["csp_violations"], "The production CSP blocked UI behavior")
+    check(not diagnostics["credential_storage"], "A Sub2API token was written to browser storage")
     check(fixture.state()["totals"]["requests"] == 5, "Management and login actions were counted as audit calls")
 
 
@@ -248,16 +308,25 @@ def main():
     args = parser.parse_args()
     output = args.artifacts.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    diagnostics = {"checks": [], "errors": [], "csp_violations": [], "requests": [], "external_requests": []}
+    diagnostics = {"checks": [], "errors": [], "csp_violations": [], "credential_storage": [],
+                   "requests": [], "external_requests": []}
     success = False
     with Fixture(args.binary, artifacts=output) as fixture, sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1440, "height": 1000}, locale="zh-CN", timezone_id="Asia/Shanghai")
         context.tracing.start(screenshots=True, snapshots=True, sources=True)
         context.expose_binding("recordFixtureCSP", lambda _source, value: diagnostics["csp_violations"].append(value))
+        context.expose_binding("recordFixtureCredentialStorage", lambda _source, value: diagnostics["credential_storage"].append(value))
         context.add_init_script("""document.addEventListener('securitypolicyviolation', event => {
             window.recordFixtureCSP({directive: event.effectiveDirective, blocked: event.blockedURI});
-        });""")
+        });
+        const fixtureSetItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+            if (/eyJ[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/.test(String(value))) {
+                window.recordFixtureCredentialStorage({key: String(key)});
+            }
+            return fixtureSetItem.call(this, key, value);
+        };""")
         page = context.new_page()
         page.set_default_timeout(8000)
 
@@ -271,9 +340,9 @@ def main():
         def observe_console(message):
             if message.type != "error":
                 return
-            # Chromium reports the deliberate bad-login HTTP 401 as a console
+            # Chromium reports the deliberate rejected sessions as a console
             # resource error. Do not suppress CSP errors or unrelated failures.
-            if (re.search(r"Failed to load resource:.*\b401\b", message.text)
+            if (re.search(r"Failed to load resource:.*\b(?:401|403)\b", message.text)
                     and urlsplit(message.location.get("url", "")).path == PREFIX + "/admin/api/state"):
                 return
             diagnostics["errors"].append({"kind": "console", "text": message.text})

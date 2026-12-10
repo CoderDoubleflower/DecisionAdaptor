@@ -18,7 +18,7 @@ import (
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/upstream"
 )
 
-const adminSecret = "test-management-secret-with-32-plus-characters"
+const adminSecret = "test-sub2api-administrator-session-token"
 
 func managementRequest(method, path, body, secret string) *http.Request {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -39,15 +39,23 @@ func newManagementServer(t *testing.T, path string) (*Server, *keyring.Manager, 
 		_, _ = io.WriteString(w, validResponse)
 	}))
 	t.Cleanup(remote.Close)
+	authRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/auth/me" || r.Header.Get("Authorization") != "Bearer "+adminSecret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"id":1,"role":"admin","status":"active"}}`)
+	}))
+	t.Cleanup(authRemote.Close)
 	cfg, err := config.LoadFrom(func(key string) string {
 		return map[string]string{"OPENAI_API_KEY": openAISecret, "ADAPTER_API_KEY": adapterSecret,
-			"ADMIN_API_KEY": adminSecret, "OPENAI_BASE_URL": remote.URL + "/v1"}[key]
+			"SUB2API_BASE_URL": authRemote.URL, "OPENAI_BASE_URL": remote.URL + "/v1"}[key]
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	manager, err := keyring.Open(keyring.Options{Path: path, InitialKeys: cfg.OpenAIAPIKeys,
-		ForbiddenKeys: []string{adapterSecret, adminSecret}, Cooldown: cfg.OpenAIKeyCooldown})
+		ForbiddenKeys: []string{adapterSecret}, Cooldown: cfg.OpenAIKeyCooldown})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +64,7 @@ func newManagementServer(t *testing.T, path string) (*Server, *keyring.Manager, 
 	t.Cleanup(client.CloseIdleConnections)
 	logs := new(bytes.Buffer)
 	s := New(cfg, client, slog.New(slog.NewJSONHandler(logs, nil)), BuildInfo{Version: "test-admin"})
+	t.Cleanup(s.adminAuth.client.CloseIdleConnections)
 	return s, manager, logs, &calls
 }
 
@@ -65,7 +74,7 @@ func TestManagementAuthenticationIsSeparateAndNeverAcceptsQueryTokens(t *testing
 		for _, secret := range []string{"", "wrong", adapterSecret, openAISecret} {
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, managementRequest("GET", path+"?token="+adminSecret+"&user_id=1", "", secret))
-			if w.Code != 401 || errorCode(t, w) != "invalid_admin_key" {
+			if w.Code != 401 || errorCode(t, w) != "invalid_sub2api_token" {
 				t.Fatal("management accepted another credential or a query token")
 			}
 		}
@@ -108,9 +117,8 @@ func TestManagementAssetsAndSubpathRedirects(t *testing.T) {
 	}
 	for _, tc := range []struct{ path, location string }{
 		{"/admin", "admin/"},
-		{"/admin?token=private-sub2-token&theme=dark", "admin/?theme=dark"},
-		{"/admin/?token=private-sub2-token&user_id=1&theme=dark&src_url=private", "./?theme=dark"},
-		{"/admin/?token=private-sub2-token&theme=unsupported", "./"},
+		{"/admin?token=private-sub2-token&theme=dark", "admin/?theme=dark&token=private-sub2-token"},
+		{"/admin?token=private-sub2-token&theme=unsupported&user_id=1&src_url=private", "admin/?token=private-sub2-token"},
 	} {
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, managementRequest("GET", tc.path, "", ""))
@@ -118,12 +126,29 @@ func TestManagementAssetsAndSubpathRedirects(t *testing.T) {
 			t.Fatalf("unsafe or prefix-breaking redirect: status=%d location=%q", w.Code, w.Header().Get("Location"))
 		}
 	}
+	for _, path := range []string{
+		"/admin/?token=private-sub2-token&user_id=1&theme=dark&src_url=private",
+		"/admin/?token=first&token=second",
+	} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, managementRequest("GET", path, "", ""))
+		if w.Code != 200 || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "private-sub2-token") {
+			t.Fatal("bootstrap token was removed before JavaScript or rendered into HTML")
+		}
+	}
+	for _, query := range []string{"token=first&token=second", "theme=dark&theme=light", "token=", "token=has+space", "token=%0A", "token=" + strings.Repeat("a", maxSub2TokenBytes+1)} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, managementRequest("GET", "/admin?"+query, "", ""))
+		if w.Code != 400 || errorCode(t, w) != "invalid_sso_parameters" || w.Header().Get("Location") != "" {
+			t.Fatal("redirect accepted ambiguous or invalid bootstrap parameters")
+		}
+	}
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, managementRequest("GET", "/admin/../.env", "", ""))
 	if w.Code != 404 || calls.Load() != 0 {
 		t.Fatal("management served a non-asset or contacted upstream")
 	}
-	s.cfg.AdminAPIKey = ""
+	s.cfg.Sub2APIBaseURL = ""
 	for _, path := range []string{"/admin/", "/admin/app.js", "/admin/api/state"} {
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, managementRequest("GET", path, "", adminSecret))
@@ -182,7 +207,7 @@ func TestManagementCRUDPersistenceAndMetadataOnlyStatistics(t *testing.T) {
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := keyring.Open(keyring.Options{Path: path, InitialKeys: []string{openAISecret}, ForbiddenKeys: []string{adminSecret, adapterSecret}})
+	reopened, err := keyring.Open(keyring.Options{Path: path, InitialKeys: []string{openAISecret}, ForbiddenKeys: []string{adapterSecret}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +230,7 @@ func TestManagementRejectsMalformedOrAmbiguousMutations(t *testing.T) {
 		{"POST", "/admin/api/keys", `null`, 400},
 		{"POST", "/admin/api/keys", `{"key":"fresh-key"} {}`, 400},
 		{"POST", "/admin/api/keys", `{"key":"` + adminSecret + `"}`, 400},
+		{"POST", "/admin/api/keys", `{"key":"fresh-key","name":"` + adminSecret + `"}`, 400},
 		{"POST", "/admin/api/keys", `{"key":"` + openAISecret + `"}`, 409},
 		{"POST", "/admin/api/keys", `{"key":"bad whitespace"}`, 400},
 		{"POST", "/admin/api/keys", `{"key":"fresh-key","name":"\ud800"}`, 400},
@@ -214,6 +240,7 @@ func TestManagementRejectsMalformedOrAmbiguousMutations(t *testing.T) {
 		{"PATCH", "/admin/api/keys/key_1", `{"enabled":false,"Enabled":true}`, 400},
 		{"PATCH", "/admin/api/keys/key_1", `{"name":"New name","enabled":null}`, 400},
 		{"PATCH", "/admin/api/keys/key_1", `{"enabled":"false"}`, 400},
+		{"PATCH", "/admin/api/keys/key_1", `{"name":"` + adminSecret + `"}`, 400},
 		{"PATCH", "/admin/api/keys/key_999", `{"enabled":false}`, 404},
 		{"GET", "/admin/api/keys/key_1", "", 405},
 		{"POST", "/admin/api/state", `{}`, 405},

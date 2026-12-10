@@ -32,14 +32,14 @@ type Server struct {
 	logger    *slog.Logger
 	build     BuildInfo
 	keyHash   [sha256.Size]byte
-	adminHash [sha256.Size]byte
+	adminAuth *sub2Authenticator
 	manager   *keyring.Manager
 	slots     chan struct{}
 }
 
 func New(cfg config.Config, client *upstream.Client, logger *slog.Logger, build BuildInfo) *Server {
 	return &Server{cfg: cfg, upstream: client, logger: logger, build: build,
-		keyHash: sha256.Sum256([]byte(cfg.AdapterAPIKey)), adminHash: sha256.Sum256([]byte(cfg.AdminAPIKey)),
+		keyHash: sha256.Sum256([]byte(cfg.AdapterAPIKey)), adminAuth: newSub2Authenticator(cfg),
 		manager: client.KeyManager(), slots: make(chan struct{}, cfg.MaxConcurrentRequests)}
 }
 

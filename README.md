@@ -8,9 +8,10 @@
 
 ## 当前状态和兼容范围
 
-本版本实现文本 `noul → predicate → noul` 转换，默认模型为 `gpt-6-luna`。协议核验基于 2026-12-09 的 OpenAI 官方文档、Sub2API 提交 `87d122d` 和 LLM Proxy `v0.6.2`；详细链接及核验结论见 [协议核验记录](docs/protocol-verification.md)。
+本版本实现文本 `noul → predicate → noul` 转换，默认模型为 `gpt-6-luna`。审计协议核验基于 2026-12-09 的 OpenAI 官方文档、Sub2API 提交 `87d122d` 和 LLM Proxy `v0.6.2`；v0.4 的自定义页面与登录接入另核验至 Sub2API 提交 `741c287`。详细链接及结论见 [协议核验记录](docs/protocol-verification.md)。
 
-- v0.3 新增管理页面：查看累计用量、近 24 小时趋势和最近调用，在线添加、命名、启停和删除 OpenAI Key；支持嵌入 Sub2API 管理员自定义页面。
+- v0.4 从 Sub2API 管理员自定义页面进入即可自动验证身份，无需额外管理密码。每次管理 API 都向固定 Sub2API 地址实时验证管理员权限，不缓存授权结果。
+- 管理页面提供累计用量、近 24 小时趋势和最近调用，以及 OpenAI Key 在线添加、命名、启停和删除。
 - 多个 OpenAI Key 按可用性切换：当前 Key 可用就持续使用，仅其不可用时为后续请求寻找下一个可用 Key。
 - Key 列表、手动启停和调用统计持久化到专用数据卷；上游 401 失败状态及冷却仍仅保存在运行时。
 - 支持 `linux/amd64`、`linux/arm64` 的 Docker 构建和发布工作流。
@@ -27,21 +28,21 @@
 
 需要 Linux Docker 主机及 Docker Compose v2；已有支持 TypeSafe 内容审计的 Sub2API。审计链路不需要 GPU 或反向代理，也不需要修改 Sub2API 主程序。若要把管理页面嵌入 Sub2API，可按后文为现有 Caddy 增加一个同源子路径。
 
-以下以 `v0.3.0` 发布产物为目标。执行前请在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 确认对应版本及镜像已发布；本文不把文档更新视为发布成功的证明。首次部署时只下载两个配置文件：
+以下以 `v0.4.0` 发布产物为目标。执行前请在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 确认对应版本及镜像已发布；本文不把文档更新视为发布成功的证明。首次部署时只下载两个配置文件：
 
 ```bash
 mkdir -p decisions-adapter
 cd decisions-adapter
 curl --fail --location --output docker-compose.yml \
-  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.3.0/docker-compose.yml
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.0/docker-compose.yml
 if [ ! -e .env ]; then
   curl --fail --location --output .env \
-    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.3.0/env.example
+    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.0/env.example
 fi
 chmod 600 .env
 ```
 
-环境变量模板下载后直接命名为 `.env`；上面的命令会保留已有 `.env`。也可以从 [v0.3.0 Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/tag/v0.3.0) 手动下载 `docker-compose.yml` 和 `env.example`，将后者改名为 `.env`。已有部署请先阅读升级章节，不要覆盖现有凭据。
+环境变量模板下载后直接命名为 `.env`；上面的命令会保留已有 `.env`。也可以从 [v0.4.0 Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/tag/v0.4.0) 手动下载 `docker-compose.yml` 和 `env.example`，将后者改名为 `.env`。已有部署请先阅读升级章节，不要覆盖现有凭据。
 
 确认现有 Sub2API 所在网络。以下容器名按实际情况调整：
 
@@ -59,7 +60,7 @@ docker inspect "$SUB2API_CONTAINER" --format '{{json .NetworkSettings.Networks}}
 
 ```dotenv
 SUB2API_NETWORK=sub2api_default
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.3.0
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.0
 ADAPTER_ADMIN_PORT=18080
 
 OPENAI_BASE_URL=https://api.openai.com/v1
@@ -68,17 +69,18 @@ OPENAI_API_KEYS=
 OPENAI_MODEL=gpt-6-luna
 
 ADAPTER_API_KEY=填写另一个独立随机密钥
-ADMIN_API_KEY=填写仅用于管理页面的独立随机密钥
+SUB2API_BASE_URL=http://sub2api:8080
+SUB2API_AUTH_TIMEOUT_MS=3000
 DATA_DIR=/data
 ```
 
-运行下面命令两次，分别生成 `ADAPTER_API_KEY` 和 `ADMIN_API_KEY`，不要重复使用同一个值。前者填入 Sub2API 审计设置，后者只用于管理页面登录：
+生成一个独立的 `ADAPTER_API_KEY`，并在 Sub2API 审计设置中使用同一个值：
 
 ```bash
 openssl rand -hex 32
 ```
 
-`ADMIN_API_KEY` 必须是 32–4096 字节、不含空白的可打印 ASCII 字符，并与适配器及所有上游 Key 不同。使用上面的 32 字节随机数会生成 64 个十六进制字符。
+`SUB2API_BASE_URL` 填适配器容器实际能访问的 Sub2API 站点根地址，示例中的 `sub2api` 应替换为实际 Docker 服务名；不要追加 `/api/v1`。程序只调用该固定地址的 `/api/v1/auth/me` 验证当前登录，不接受浏览器提供其他验证地址。此客户端绕过适配器的出站代理环境变量。管理页面使用 Sub2API 已登录管理员的 access token，**不再配置 `ADMIN_API_KEY`，也不需要复制 Sub2API 的 JWT 签名密钥**。
 
 使用默认 `DATA_DIR=/data` 时，可以让两项 OpenAI Key 配置都为空，启动后从管理页面添加第一把 Key。空池期间审计返回 503 `upstream_keys_unavailable`；进程健康检查仍可能正常。
 
@@ -90,13 +92,13 @@ OPENAI_API_KEYS='["sk-proj-example-1","sk-proj-example-2"]'
 OPENAI_KEY_COOLDOWN_MS=60000
 ```
 
-示例中的 Key 是虚构占位值，需要替换为真实 Key。非空 `OPENAI_API_KEYS` 必须是含 1–128 个字符串的 JSON 数组；各 Key 不能重复、不能包含空白，并且都必须与 `ADAPTER_API_KEY`、`ADMIN_API_KEY` 不同。在 `.env` 中保留数组外层单引号，数组里的字符串使用 JSON 双引号。
+示例中的 Key 是虚构占位值，需要替换为真实 Key。非空 `OPENAI_API_KEYS` 必须是含 1–128 个字符串的 JSON 数组；各 Key 不能重复、不能包含空白，并且都必须与 `ADAPTER_API_KEY` 不同。在 `.env` 中保留数组外层单引号，数组里的字符串使用 JSON 双引号。
 
-`OPENAI_API_KEY` 与 `OPENAI_API_KEYS` 不能同时非空。有持久化目录时，两项都为空也能启动；只有 `DATA_DIR` 和 `ADMIN_API_KEY` 都为空的旧式内存模式，才要求上游 Key 配置非空。
+`OPENAI_API_KEY` 与 `OPENAI_API_KEYS` 不能同时非空。有持久化目录时，两项都为空也能启动；未启用管理且没有 `DATA_DIR` 的旧式内存模式仍要求上游 Key 配置非空。
 
 **环境变量只在不存在 `state.json` 时导入一次。此后保存的列表是唯一依据，包括主动删除全部密钥后的空列表。** 修改环境变量不会覆盖已有池，停用管理页面也不会重新导入旧 Key。确认已成功导入后，可将两项环境变量留空，后续在页面管理。
 
-真实 OpenAI Key 只保存在适配器及其受保护的配置/数据文件中。**Sub2API 始终只填一个 `ADAPTER_API_KEY`**，不要把上游 Key 或 `ADMIN_API_KEY` 填进 Sub2API 的审计 API Key 列表。
+真实 OpenAI Key 只保存在适配器及其受保护的配置/数据文件中。**Sub2API 的审计 API Key 列表始终只填一个 `ADAPTER_API_KEY`**，不要填上游 Key 或 Sub2API 登录令牌；审核调用鉴权与管理登录是两条独立链路。
 
 ### 3. 拉取镜像并启动
 
@@ -112,7 +114,7 @@ Docker 会自动选择主机对应的 `amd64` 或 `arm64` 镜像。默认 Compos
 
 Compose 配置已包含只读根文件系统、非 root 用户、移除全部 Linux capabilities、禁止获取新权限及日志轮转。专用 named volume `adapter-data` 挂载到 `/data`；新卷由镜像中的目录初始化为 UID/GID `65532:65532`、权限 `0700`。已有卷或自定义 bind mount 也须满足该所有者和权限，不能把共享目录直接作为 `DATA_DIR`。
 
-默认端口映射是 `127.0.0.1:18080:8080`。可在服务器本机访问 `http://127.0.0.1:18080/admin/`；远程浏览器请使用下文的 Caddy HTTPS 子路径，或已有安全的本机端口转发。审计链路仍通过 Docker 网络访问，不需要公开 `/v1/systemone`。
+默认端口映射是 `127.0.0.1:18080:8080`，供本机 Caddy 代理管理路径。管理页面应从下文的 Sub2API 自定义菜单进入；直接打开或刷新不带令牌的 `/admin/` 只显示进入指引。审计链路仍通过 Docker 网络访问，不需要公开 `/v1/systemone`。
 
 ### 4. 配置 Sub2API
 
@@ -177,17 +179,30 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 
 必须填写完整 HTTPS URL，不能只填 `/decision-adaptor/admin/`。管理页面通过 `frame-ancestors 'self'` 和 `X-Frame-Options: SAMEORIGIN` 限制同源嵌入；如果 Caddy 已统一设置 `DENY` 或更严格的 CSP，需要让此路径的响应允许同源嵌入。具体源码依据见 [自定义页面核验](docs/protocol-verification.md#sub2api-自定义页面与管理认证)。
 
-**菜单的管理员可见性不替代后端授权。** 首次打开页面仍需输入独立的 `ADMIN_API_KEY`。验证成功后只在当前标签页、当前管理路径的 `sessionStorage` 保存；浏览器拒绝该存储时退回页面内存。退出或管理 API 返回 401 会清除凭据。不要将管理密钥放入菜单 URL。
+**菜单的管理员可见性不替代后端授权。** 打开菜单后，页面使用 Sub2API 自动传入的 access token 验证身份，成功后直接显示管理数据，不需要再输入密码。后端每次管理请求都向固定 `/api/v1/auth/me` 验证 HTTP 200、`code:0`、正数用户 ID、`role:admin` 和 `status:active`，不使用前端传入的 `user_id` 或解码出的角色作为授权依据。
 
-Sub2API 会自动向自定义页 URL 添加自己的 `token`、`user_id` 等参数。本服务在返回 HTML 前通过 303 跳转只保留合法 `theme`，前端再清理其余 query/hash；管理 API 不接受 URL token，也不使用 Sub2API JWT 登录。不会调用 `/api/v1/auth/me`，因此不会因重放会话令牌改变 IP/UA 而触发 Sub2API 会话绑定撤销。初次请求已到达 Caddy，后续清理不能替代前面的 `log_skip`。
+Sub2API 自动添加的唯一 `token` 只在页面启动时捕获到内存，随后立即从地址栏清理，其他 `user_id`、`src_url` 等 query/hash 也被移除，仅保留合法主题。后续 API 使用 Authorization Bearer；管理 API 本身不接受 query token。令牌不写入 sessionStorage/localStorage，也不由适配器刷新。页面会清理旧版遗留的当前路径管理密钥存储项。
 
-### 3. 使用管理页面
+如果登录过期或账号不再是管理员，页面清空令牌和管理数据，提示重新从 Sub2API 进入；验证服务暂不可用时可重试。Sub2API 自身续期并更新 access token 时，核验版本会更新 iframe 地址，重新带入新令牌。独立刷新已经清理 URL 的页面不会恢复旧令牌；请返回父页面重新打开。不要手工将登录 token 固定在菜单 URL 中。初次请求已到达 Caddy，地址清理不能替代前面的 `log_skip`。
+
+### 3. 保持客户端 IP 和 User-Agent
+
+Sub2API 可将会话绑定到登录时的 IP 与 User-Agent。适配器验证身份时必须让 Sub2API 看到同一客户端上下文，不能把浏览器 UA 改成服务端默认 UA，也不能把真实客户端 IP 改成 Docker、Caddy 或 CDN 节点地址。
+
+- Caddy 应保留原 User-Agent，并提供正确的标准客户端 IP 头。其默认代理保留大部分请求头，同时处理 `X-Forwarded-*`；有前置 CDN/代理时，应结合实际可信代理范围配置，而不是无条件信任外部伪造头。[Caddy 请求头说明](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)
+- 适配器只在请求直接来源属于 `SUB2API_TRUSTED_PROXIES` 时读取 `CF-Connecting-IP`、`X-Real-IP`、`X-Forwarded-For`，按兼容规则解析有效 IP 后向 Sub2API 传递规范化的客户端地址。默认范围涵盖 loopback、RFC1918 私网与 IPv6 ULA，生产环境可收窄为实际 Caddy 来源 IP/CIDR。
+- Sub2API 默认的 `security.trust_forwarded_ip_for_api_key_acl` 转发兼容模式可以使用这些标准头。如果你关闭了该设置且启用了会话绑定，必须在 **Sub2API 的 `server.trusted_proxies` 中增加适配器访问它时的实际来源 IP/CIDR，并保留原 Caddy 及其他必要代理条目**。
+- 如果已有部署使用自定义真实 IP 头，应在 Caddy 的管理路径中将已可信解析的真实客户端地址映射为上述标准头，让适配器和 Sub2API 得到一致结果。不要直接用 CDN 节点地址覆盖真实 IP。
+
+JWT 含 `bnd` 时，适配器会先检查明显的上下文不匹配，返回 `sub2api_context_mismatch`，避免继续发送必然不匹配的身份请求；这项预检不是签名验证或管理员授权。实际权限仍由在线 `/auth/me` 决定。各部署的代理与安全配置不同，需核对两端 IP 解析一致性；出现此错误应修正代理信任与转发，不建议关闭会话绑定。详细源码证据见 [协议记录](docs/protocol-verification.md#会话绑定与代理契约)。
+
+### 4. 使用管理页面
 
 页面提供累计请求/成功率/耗时/Token、近 24 小时趋势、密钥状态和最近调用。可按密钥和成功/失败筛选，每页 20 条，并查看请求 ID、状态码、耗时、用量和固定错误代码。页面不返回已保存的真实 Key 或尾号，也不展示提示词与响应正文。
 
 每 10 秒自动刷新，可暂停或手动刷新；页面隐藏时停止轮询。主题读取 Sub2API 传入的 `theme=light|dark`，独立打开时按浏览器偏好选择。新增、改名、启停、删除会在线生效，**仅影响后续新请求，已发出的在途请求可以完成**。删除须确认；上游 401 后可显式“重新启用”，但这不会修复真实的无效 Key 或项目权限。
 
-`ADMIN_API_KEY` 留空时，管理页面及管理 API 返回 404。保留 `DATA_DIR=/data` 即仍使用同一个持久化池；关闭管理页面不会退回环境变量或让被删除的 Key 复活。
+`SUB2API_BASE_URL` 留空时，管理页面及管理 API 返回 404。保留 `DATA_DIR=/data` 即仍使用同一个持久化池；关闭管理页面不会退回环境变量或让被删除的 Key 复活。“结束管理”只清除适配器当前页面的登录信息，不退出 Sub2API。
 
 ## 三、环境变量
 
@@ -196,11 +211,13 @@ Sub2API 会自动向自定义页 URL 添加自己的 `token`、`user_id` 等参�
 | `LISTEN_ADDR` | `:8080` | HTTP 监听地址 |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | HTTP(S) 绝对地址，路径以 `/v1` 结尾；可含前置路径，例如 `/api/v1` |
 | `OPENAI_API_KEY` | 无 | 单 Key 首次导入配置，与 `OPENAI_API_KEYS` 不能同时非空；已有状态文件后不覆盖池 |
-| `OPENAI_API_KEYS` | 无 | 首次导入的 JSON 字符串数组，非空时含 1–128 个不同 Key；均与适配器及管理密钥不同 |
+| `OPENAI_API_KEYS` | 无 | 首次导入的 JSON 字符串数组，非空时含 1–128 个不同 Key；均与适配器密钥不同 |
 | `OPENAI_KEY_COOLDOWN_MS` | `60000` | 429 缺少有效未来 `Retry-After` 时的回退冷却时长，范围 `1000–3600000` 毫秒 |
 | `OPENAI_MODEL` | `gpt-6-luna` | 允许调用的唯一模型；客户端省略 model 时使用此值 |
 | `ADAPTER_API_KEY` | 无 | 必填，与所有上游密钥不同，不含空白 |
-| `ADMIN_API_KEY` | 空 | 非空时启用管理页面/API；32–4096 字节可打印 ASCII，无空白，独立于适配器及所有上游 Key |
+| `SUB2API_BASE_URL` | 程序默认空，模板 `http://sub2api:8080` | 非空启用管理页面/API；固定 Sub2API 站点根地址，不追加 `/api/v1`，不允许凭据/query/fragment；空值关闭管理 |
+| `SUB2API_AUTH_TIMEOUT_MS` | `3000` | 在线身份验证超时，范围 `100–10000` 毫秒；独立于 OpenAI 审计超时 |
+| `SUB2API_TRUSTED_PROXIES` | loopback、RFC1918、IPv6 ULA | 允许向适配器提供原客户端 IP 头的直接代理来源，逗号分隔 IP/CIDR；可收窄为 Caddy 来源，`none` 表示不采信转发头 |
 | `DATA_DIR` | Compose 为 `/data` | 专用持久化目录；非空时即启用持久化，与管理开关独立。启用管理但未配置目录时也使用 `/data`；必须是绝对路径且不能为根目录 |
 | `TIMEOUT_MS` | `8000` | 上游请求总超时，范围 `1–300000` 毫秒 |
 | `MAX_REQUEST_BYTES` | `4194304` | 最大请求体，范围 `1–67108864` 字节 |
@@ -212,7 +229,7 @@ Sub2API 会自动向自定义页 URL 添加自己的 `token`、`user_id` 等参�
 | `HTTPS_PROXY` | 空 | 可选 HTTPS 上游代理 |
 | `NO_PROXY` | 空 | 不经过代理的主机、IP、CIDR，可用逗号分隔 |
 | `SUB2API_NETWORK` | 无 | Compose 使用的现有 Docker 网络名 |
-| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:0.3.0` | Compose 使用的发布镜像；可固定其他版本标签或 digest |
+| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:0.4.0` | Compose 使用的发布镜像；可固定其他版本标签或 digest |
 | `ADAPTER_ADMIN_PORT` | `18080` | Compose 映射到宿主机 `127.0.0.1` 的端口；修改后同步调整主机 Caddy upstream |
 
 支持 Go 标准代理环境变量及其小写形式；大写优先。程序在启动时检查配置，非法配置直接退出。`OPENAI_BASE_URL` 禁止 URL 内凭据、query 和 fragment；末尾斜杠会规范化。不允许请求调用者覆盖上游地址或上游鉴权。
@@ -239,7 +256,7 @@ Sub2API 会自动向自定义页 URL 添加自己的 `token`、`user_id` 等参�
 
 **手动停用、删除、名称和 Key 列表会持久化；401 认证失败及 403/429 冷却只保存在内存。** 重启会清除运行时认证失败和冷却，但不会撤销手动停用或恢复已删除 Key；显式启用也会清除该 Key 的运行时故障状态。状态清除不代表真实权限、额度或网络已经恢复。
 
-修改 `.env` 中的管理密钥、上游地址、模型等进程配置后，执行 `docker compose up -d` 重新创建容器；仅执行 `docker restart` 不会加载新的 `.env`。已有持久化池的 Key 列表应通过管理页面修改，不通过改变上游 Key 环境变量覆盖。
+修改 `.env` 中的 Sub2API 地址、可信代理、上游地址、模型等进程配置后，执行 `docker compose up -d` 重新创建容器；仅执行 `docker restart` 不会加载新的 `.env`。已有持久化池的 Key 列表应通过管理页面修改，不通过改变上游 Key 环境变量覆盖。
 
 Sub2API 还管理它所配置的那个本地审计 Key：核验版本收到 429 时冻结该 Key 1 分钟，收到 502 时冻结 10 秒；上游 401/403 经适配器返回的是 502。因此，即使适配器池内已有其他可用 Key，Sub2API 也可能要等自己的冻结期结束后才再次调用适配器。这一切换只作用于后续实际到达适配器的请求，不改变 Sub2API 的失败放行策略。[冻结逻辑与时长依据](docs/protocol-verification.md#sub2api-对适配器-key-的冻结)
 
@@ -284,7 +301,7 @@ OpenAI 的请求/Token 限额按组织和项目等层级执行。同一组织或
 
 - `state` 必须为非空文本；保留收到的原文，不截断、翻译或重组。
 - `questions` 为 1–400 个问题；键按字典序生成稳定的上游数组，保留斜杠和自定义类别名称。
-- v0.3 仍只接受 `noul` 及字符串 `instructions`。不支持 `choice`、`score`、`criteria` 等扩展；不支持的字段明确报错，避免静默丢失规则。
+- v0.4 仍只接受 `noul` 及字符串 `instructions`。不支持 `choice`、`score`、`criteria` 等扩展；不支持的字段明确报错，避免静默丢失规则。
 - 指定的模型与 `OPENAI_MODEL` 不一致时返回 400，不静默替换。
 - 省略 `model` 时使用配置值；显式传空字符串或 null 会报错。重复 JSON 对象键、无效 UTF-8 及未配对的 Unicode 转义也会被拒绝，避免静默覆盖字段或改写文本。
 - 按上游 `answer.name` 匹配结果，不依赖答案数组顺序。
@@ -349,7 +366,7 @@ OpenAI 的请求/Token 限额按组织和项目等层级执行。同一组织或
 
 ### 管理 REST API
 
-所有 `/admin/api/*` 请求都需要 `Authorization: Bearer ADMIN_API_KEY`；`ADAPTER_API_KEY` 和 URL 参数不能替代它。写请求使用 `Content-Type: application/json`，最大 32 KiB，拒绝未知字段、重复字段、null 及非法 JSON。管理 API 关闭时统一返回 404。
+所有 `/admin/api/*` 请求都需要 `Authorization: Bearer <Sub2API access token>`，每次都实时验证 active 管理员，无授权缓存；`ADAPTER_API_KEY`、旧管理密钥和 URL 参数不能替代它。写请求使用 `Content-Type: application/json`，最大 32 KiB，拒绝未知字段、重复字段、null 及非法 JSON。管理 API 关闭时统一返回 404。
 
 | 方法与内部路径 | 请求体 | 成功结果 |
 | --- | --- | --- |
@@ -360,7 +377,7 @@ OpenAI 的请求/Token 限额按组织和项目等层级执行。同一组织或
 
 KeyView 提供 ID、名称、enabled、状态、current、冷却截止时间、创建/更新时间及统计，永不包含真实 Key 或尾号。`current`/`active_key_id` 表示当前或最近选中项，不能单凭它认定 Key 可用；须同时检查状态。全部 Key 共用同一个上游地址、模型和出站代理，最多 128 把。
 
-管理错误沿用 `{ "error": { "code", "message", "type" } }`：无效管理密钥为 401 `invalid_admin_key`，重复密钥为 409 `duplicate_key`，数量上限为 409 `key_limit`，无效字段为 400，保存失败为 503 `persistence_failed`。管理页面将固定代码翻译成中文，不显示任意上游错误正文。接口实现见 [admin.go](internal/server/admin.go) 和 [状态类型](internal/keyring/types.go)。
+管理错误沿用 `{ "error": { "code", "message", "type" } }`：过期或无效登录为 401 `invalid_sub2api_token`，上下文不匹配为 401 `sub2api_context_mismatch`，普通用户为 403 `sub2api_admin_required`，身份服务不可用为 503 `sub2api_auth_unavailable`。重复上游密钥仍为 409 `duplicate_key`，数量上限为 409 `key_limit`，无效字段为 400，保存失败为 503 `persistence_failed`。管理页面按固定代码显示中文，不反射身份服务或上游的任意错误正文。接口实现见 [admin.go](internal/server/admin.go) 和 [状态类型](internal/keyring/types.go)。
 
 ## 五、连通性测试
 
@@ -406,8 +423,12 @@ unset TEST_ADAPTER_KEY ADAPTER_IP
 | 503，`upstream_keys_unavailable` | 池可能为空、全部手动停用、401 失败或冷却；有 `Retry-After` 时等待最早恢复，否则检查管理页面 |
 | 503，其他错误码 | 检查是否本地并发达到上限，结合上游承载能力调整并发和 Sub2API 调度 |
 | 改了 `.env` 仍使用旧 Key | 已有 `state.json` 后，Key 环境变量仅作为历史首次导入配置；请在管理页面修改池。其他进程配置变更仍需 `docker compose up -d` |
-| 管理页/API 404 | 检查 `ADMIN_API_KEY` 是否非空、容器是否已重新创建，以及 Caddy 去前缀后是否指向 `/admin/` |
-| 管理页 401 | 此处使用独立 `ADMIN_API_KEY`，不能使用审计 Key、OpenAI Key 或 Sub2API JWT |
+| 管理页/API 404 | 检查 `SUB2API_BASE_URL` 是否非空、容器是否已重新创建，以及 Caddy 去前缀后是否指向 `/admin/` |
+| 管理页提示从 Sub2API 进入 | 从管理员自定义菜单打开；直接刷新已清理 URL 的页面不会恢复令牌 |
+| 管理页 401 `invalid_sub2api_token` | 登录可能过期或无效，重新登录 Sub2API 并重新打开菜单；不要输入旧管理密钥 |
+| 管理页 401 `sub2api_context_mismatch` | 核对真实客户端 IP、原 User-Agent、适配器可信代理范围及 Sub2API 的代理信任设置 |
+| 管理页 403 | 当前账号必须是 active 管理员；仅将菜单设为管理员可见不能赋予管理员权限 |
+| 管理页 503 `sub2api_auth_unavailable` | 适配器能否访问固定 `SUB2API_BASE_URL/api/v1/auth/me`、地址是否误带 `/api/v1`、身份超时是否合适 |
 | 管理页无法嵌入 | 使用同源完整 HTTPS URL，检查页面响应是否被额外加上 `X-Frame-Options: DENY` 或冲突 CSP |
 | 新增/启停提示保存失败 | 检查 `/data` 的可写数据卷、UID/GID 65532、目录 0700 和磁盘空间；先确认保存状态，再重复操作 |
 | 重启后找不到后台添加的 Key | 是否仍挂载原来的数据卷、使用相同 Compose 项目/目录，是否误删卷或更改 `DATA_DIR` |
@@ -462,49 +483,53 @@ docker compose start decisions-adapter
 
 升级和回滚都保留数据卷，**不要执行 `docker compose down -v`**；该命令会删除 Compose 数据卷，导致后台管理的密钥和统计丢失。
 
-网络侧复用一个 HTTP Client 和 Transport，支持连接池、Keep-Alive、HTTP/2、标准环境代理及正常 TLS 验证。客户端取消会传递给上游。服务限制并发及双向消息体大小，拒绝重定向，并支持优雅关闭。v0.3 保持按可用性选择 Key，仍不做内部重试、结果缓存或分块；Sub2API 自己配置的重试是新的审计请求，仍可能重复触发付费调用。
+网络侧复用一个 HTTP Client 和 Transport，支持连接池、Keep-Alive、HTTP/2、标准环境代理及正常 TLS 验证。客户端取消会传递给上游。服务限制并发及双向消息体大小，拒绝重定向，并支持优雅关闭。v0.4 保持按可用性选择 Key，仍不做内部重试、结果缓存或分块；Sub2API 自己配置的重试是新的审计请求，仍可能重复触发付费调用。
 
 ## 七、升级与回滚
 
-### 从 0.2.0 升级到 0.3.0
+### 从 0.3.0 升级到 0.4.0
 
-现有 `.env` **不要被新模板覆盖**。保留 `SUB2API_NETWORK`、`ADAPTER_API_KEY`、上游地址、模型、代理及原有单/多 Key 配置，先备份配置和旧镜像：
+保留现有 `.env`、Compose 项目和 `adapter-data` 数据卷；先按上一章备份配置与数据。**数据文件格式不变，无需重新导入 OpenAI Key，也不要删除状态文件。**
 
-```bash
-cp .env .env.before-0.3
-cp docker-compose.yml docker-compose.yml.before-0.3
-chmod 600 .env.before-0.3
-docker image tag "$(docker inspect --format '{{.Image}}' decisions-adapter)" decisionadaptor:rollback
-```
-
-**必须下载新版本 Compose**，它增加了专用数据卷和 loopback 端口映射。确认发布产物存在后执行，并核对自己原有的网络、超时等定制：
-
-```bash
-curl --fail --location --output docker-compose.yml \
-  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.3.0/docker-compose.yml
-```
-
-在已有 `.env` 中新增或修改这些配置，管理密钥用 `openssl rand -hex 32` 单独生成：
+1. 从已有 `.env` 删除旧 `ADMIN_API_KEY`。v0.4 不再识别它，也不会要求用户输入新的管理密码。
+2. 将 `ADAPTER_IMAGE` 改为 `ghcr.io/coderdoubleflower/decisionadaptor:0.4.0`。
+3. 加入适配器可访问的 `SUB2API_BASE_URL` 与身份超时。保留原 `ADAPTER_API_KEY`、`DATA_DIR`、网络、模型、上游地址和代理配置。
+4. 核对前文的真实客户端 IP/UA 转发与可信代理条件。已有正确的 Caddy 同源路径与管理员菜单可以继续使用。
 
 ```dotenv
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.3.0
-ADAPTER_ADMIN_PORT=18080
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.0
+SUB2API_BASE_URL=http://sub2api:8080
+SUB2API_AUTH_TIMEOUT_MS=3000
 DATA_DIR=/data
-ADMIN_API_KEY=填写新生成的独立管理密钥
 ```
 
-首次启动 0.3 时，原有上游环境变量会导入新状态文件。Sub2API 中的 `ADAPTER_API_KEY` 保持原值，无需改审计协议配置。执行：
+`SUB2API_TRUSTED_PROXIES` 缺省时使用 loopback、RFC1918 和 ULA 范围，也可以按实际 Caddy 来源收窄。确认发布产物可用后执行：
 
 ```bash
+docker image tag "$(docker inspect --format '{{.Image}}' decisions-adapter)" decisionadaptor:rollback
 docker compose pull
 docker compose up -d
 docker compose exec -T decisions-adapter /adapter healthcheck
 docker compose logs --tail=100 decisions-adapter
 ```
 
-然后增加 Caddy 子路径、登录管理页面，确认 Key 列表和持久化状态，再执行一次 Sub2API 审计测试。配置变更必须重新创建容器，不能只 `docker restart`。导入成功后可清空 `.env` 中的上游 Key 配置，并用页面管理；保存的空池也不会重新从环境导入。
+然后从已登录的 Sub2API 管理员自定义菜单重新打开页面，确认无需额外密码、原 Key 列表和统计仍在，再执行一次审计测试。旧页面若仍显示密码框，应从父页面重新打开以加载新资源。首次验证遇到 `sub2api_context_mismatch` 时先修正代理上下文，不要通过关闭会话绑定来绕过。
 
-从 0.1 升级同样可以保留原单 Key 配置按此步骤导入。若暂不启用页面，把 `ADMIN_API_KEY` 留空即可；保留 `DATA_DIR=/data` 仍会持久化池和统计。
+### 从 0.2.0 或更早版本升级
+
+这些版本还没有管理数据卷。先备份当前 `.env`、Compose 和镜像，再下载 v0.4.0 的新 Compose，它包含专用卷和本机端口映射：
+
+```bash
+cp .env .env.before-0.4
+cp docker-compose.yml docker-compose.yml.before-0.4
+chmod 600 .env.before-0.4
+curl --fail --location --output docker-compose.yml \
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.0/docker-compose.yml
+```
+
+不要下载新模板覆盖 `.env` 中的真实凭据。在原配置中加入上述 Sub2API 登录配置与 `DATA_DIR=/data`，保留原单/多 Key 环境变量作为首次导入种子，以及原 `ADAPTER_API_KEY`、网络、模型和代理。首次启动会创建状态文件并导入；以后以数据卷中的列表为准，包括主动清空后的空池。按上一节拉取启动，再配置 Caddy 子路径与管理员自定义菜单。
+
+若暂不启用页面，令 `SUB2API_BASE_URL` 为空即可；保留 `DATA_DIR=/data` 仍会保存池和统计。所有配置变更通过 `docker compose up -d` 重新创建容器，不能只执行 `docker restart`。
 
 ### 升级镜像
 
@@ -530,6 +555,8 @@ docker compose exec -T decisions-adapter /adapter healthcheck
 检查版本、日志，并重新进行 Sub2API API Key 测试。确认联调通过前保留备份和回滚镜像。生产部署建议固定完整版本标签或 `ghcr.io/…@sha256:…`，不要只依赖 `latest`。
 
 ### 回滚镜像
+
+**回滚到 0.3.0 会恢复旧的独立管理密钥登录。** 保留数据卷，在 `.env` 中恢复备份的 `ADMIN_API_KEY`；该版本不使用 `SUB2API_BASE_URL` 做自动登录。0.3 与 0.4 的状态文件格式兼容，不需要重新导入上游 Key。恢复旧版后从父页面重新打开，管理卡片会要求旧的独立口令。
 
 将 `.env` 中的 `ADAPTER_IMAGE` 改为 `decisionadaptor:rollback`。如果升级也修改了 Compose 或环境配置，先恢复匹配的备份，然后设置该回滚镜像名。执行：
 
@@ -588,7 +615,7 @@ gofmt -l .
 go build -o bin/adapter ./cmd/adapter
 ```
 
-测试通过 `testing` / `httptest` 覆盖请求转换、答案完整性、0/1 概率、鉴权隔离、取消/超时、上游错误、并发限制、体积限制、拒绝重定向、Key 可用性切换、冷却/禁用及日志脱敏。v0.3 增加管理 API、动态 Key 与在途请求、持久化/空池恢复、写入失败、统计保留和敏感字段隔离的测试。它们不会调用付费 OpenAI API；具体执行结果以对应提交的 CI 记录为准。前端设计与交互验收范围见 [管理页面设计记录](docs/admin-design.md)。
+测试通过 `testing` / `httptest` 覆盖请求转换、答案完整性、0/1 概率、鉴权隔离、取消/超时、上游错误、并发限制、体积限制、拒绝重定向、Key 可用性切换、冷却/禁用及日志脱敏。管理测试覆盖动态 Key 与在途请求、持久化/空池恢复、写入失败、统计保留和敏感字段隔离；v0.4 还覆盖 Sub2API 在线鉴权、普通用户拒绝、失效令牌、代理上下文与自动进入流程。它们不会调用付费 OpenAI API；具体执行结果以对应提交的 CI 记录为准。前端设计与交互验收范围见 [管理页面设计记录](docs/admin-design.md)。
 
 CI 在分支提交和 PR 上运行 Go 1.26/1.27 测试、race、vet、格式检查、Compose 校验、amd64 镜像构建/健康检查以及 arm64 镜像构建。容器镜像大小写入 CI 摘要；20 MB 是目标，实际以构建产物为准。
 
@@ -604,17 +631,17 @@ CI 在分支提交和 PR 上运行 Go 1.26/1.27 测试、race、vet、格式检�
 仓库维护者确认版本已准备好后，可执行例如：
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
-也可以从准备好的提交创建 `release/v0.3.0` 发布分支。工作流会使用该提交构建镜像，并在创建 Release 时生成对应的 `v0.3.0` 标签；如果标签已存在，分支发布会停止，避免重复发布该版本。
+也可以从准备好的提交创建 `release/v0.4.0` 发布分支。工作流会使用该提交构建镜像，并在创建 Release 时生成对应的 `v0.4.0` 标签；如果标签已存在，分支发布会停止，避免重复发布该版本。
 
 以上操作会触发实际发布；仅创建源码或推送普通分支不会发布镜像。工作流使用仓库的 `GITHUB_TOKEN`，不需要把 OpenAI API Key 放到 GitHub Secrets 中。
 
-## v0.3 边界
+## v0.4 边界
 
-本版本支持文本内容审计、上游 Key 可用性切换，以及独立管理密钥保护的 Web 页面和本地 JSON 状态持久化。它没有多用户账号体系、Sub2API 单点登录、金额计费、审核规则管理、结果缓存或图片审计，也不提供 `/v1/chat/completions`、`/v1/moderations` 或 `/v1/responses`。多个 Key 共用同一个上游地址、模型和出站代理；Key 切换不涉及模型路由或不同网关之间的调度。Sub2API 当前 TypeSafe 审计链路仅向该接口发送文本；适配器不从模型转发链路补取图片。
+本版本支持文本内容审计、上游 Key 可用性切换、复用 Sub2API 管理员登录的 Web 页面和本地 JSON 状态持久化。适配器不建立自己的多用户账号或密码体系，不负责 Sub2API access token 续期；它也不提供金额计费、审核规则管理、结果缓存、图片审计或 `/v1/chat/completions`、`/v1/moderations`、`/v1/responses`。多个 Key 共用同一个上游地址、模型和出站代理，不涉及模型路由或不同网关调度。Sub2API 当前 TypeSafe 审计链路仅发送文本；适配器不从模型转发链路补取图片。
 
 ## 许可证
 

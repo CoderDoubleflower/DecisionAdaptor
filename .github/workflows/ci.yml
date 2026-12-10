@@ -55,12 +55,12 @@ jobs:
           .venv-browser/bin/python -m pip install playwright==1.62.0
           .venv-browser/bin/python -m playwright install --with-deps --only-shell chromium
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-      - name: Check local upstream and reverse-proxy fixture
+      - name: Check fake Sub2API, upstream and reverse-proxy fixtures
         run: |
           .venv-browser/bin/python .github/scripts/admin_fixture.py \
             --binary "$RUNNER_TEMP/decision-adaptor-browser" --port 0 --self-test \
             --artifacts artifacts/admin-ui/fixture-self-test
-      - name: Exercise management page, iframe, keyboard and responsive themes
+      - name: Exercise Sub2API SSO, management page, iframe and responsive themes
         run: |
           .venv-browser/bin/python .github/scripts/admin_browser_test.py \
             --binary "$RUNNER_TEMP/decision-adaptor-browser" --artifacts artifacts/admin-ui
@@ -76,6 +76,8 @@ jobs:
   container:
     name: Container build, health and persistence
     runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -95,13 +97,25 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config --quiet
+          python3 .github/scripts/admin_fixture.py --auth-only --host 0.0.0.0 --port 18082 \
+            > "$RUNNER_TEMP/decision-adaptor-auth-fixture.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/decision-adaptor-auth-fixture.pid"
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:18082/healthz > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 2 http://127.0.0.1:18082/healthz > /dev/null
           docker volume create decisions-adapter-ci-data
           docker run -d --name decisions-adapter-ci --read-only \
             --cap-drop ALL --security-opt no-new-privileges:true \
+            --add-host host.docker.internal:host-gateway \
             -e 'OPENAI_API_KEYS=["ci-upstream-placeholder-1","ci-upstream-placeholder-2"]' \
             -e OPENAI_BASE_URL=http://127.0.0.1:9/v1 \
             -e ADAPTER_API_KEY=ci-local-placeholder \
-            -e ADMIN_API_KEY=fixture-admin-only-000000000000000000000000 \
+            -e SUB2API_BASE_URL=http://host.docker.internal:18082 \
+            -e SUB2API_AUTH_TIMEOUT_MS=3000 \
             -e DATA_DIR=/data \
             -v decisions-adapter-ci-data:/data \
             decisionadaptor:ci
@@ -142,6 +156,9 @@ jobs:
         run: |
           docker rm -f decisions-adapter-ci || true
           docker volume rm decisions-adapter-ci-data || true
+          if [ -f "$RUNNER_TEMP/decision-adaptor-auth-fixture.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/decision-adaptor-auth-fixture.pid")" || true
+          fi
       - name: Build arm64 image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:

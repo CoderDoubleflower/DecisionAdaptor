@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the real adapter against a local fake upstream and a prefix proxy.
+"""Run the real adapter with a fake Sub2API, fake upstream and prefix proxy.
 
 Standard library only. All credentials below are public test values, and the
 adapter receives an explicit loopback OPENAI_BASE_URL in an isolated environment.
@@ -13,7 +13,10 @@ adapter receives an explicit loopback OPENAI_BASE_URL in an isolated environment
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import html
+import hmac
 import http.client
 import json
 import os
@@ -25,19 +28,51 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
-ADMIN_KEY = "fixture-admin-only-000000000000000000000000"
 ADAPTER_KEY = "fixture-adapter-only-000000000000000000000"
 UPSTREAM_KEYS = ["fixture-openai-only-key-1", "fixture-openai-only-key-2", "fixture-openai-only-key-3"]
-SUB2_TOKEN = "fixture-sub2-token-is-not-a-management-credential"
+JWT_SIGNING_KEY = b"public-fixture-only-jwt-signing-key-never-use-in-production"
 MODEL = "gpt-5.4-nano"
 PREFIX = "/decision-adaptor"
 RATE_LIMIT_INPUT = "__fixture_429__"
 AUTH_FAILURE_INPUT = "__fixture_401__"
 AUDIT_TEXT = "fixture-private-audit-text-must-not-appear-in-metadata"
 AUDIT_RULE = "fixture-private-instruction-must-not-appear-in-metadata"
+
+
+def encode_segment(value):
+    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+
+def mint_token(user_id=1, role="admin", lifetime=3600, session="fixture-session"):
+    """Produce only public test JWTs, never a token accepted by a real Sub2API."""
+    now = int(time.time())
+    header = encode_segment({"alg": "HS256", "typ": "JWT"})
+    claims = encode_segment({"user_id": user_id, "role": role, "token_version": 1,
+                             "sid": session, "iat": now, "nbf": now - 1, "exp": now + lifetime,
+                             "fixture": "decisionadaptor-local-only"})
+    message = header + "." + claims
+    signature = base64.urlsafe_b64encode(hmac.digest(JWT_SIGNING_KEY, message.encode(), "sha256")).rstrip(b"=").decode()
+    return message + "." + signature
+
+
+SUB2_TOKEN = mint_token()
+SUB2_RENEWED_TOKEN = mint_token(session="fixture-renewed-session")
+SUB2_USER_TOKEN = mint_token(user_id=2, role="user")
+# A signed role claim is still subordinate to the backend's current user role.
+SUB2_FORGED_ROLE_TOKEN = mint_token(user_id=2, role="admin")
+SUB2_EXPIRED_TOKEN = mint_token(lifetime=-60)
+SUB2_INACTIVE_TOKEN = mint_token(user_id=3)
+SUB2_BAD_TOKEN = SUB2_TOKEN.rsplit(".", 1)[0] + "." + "A" * 43
+
+
+def embedded_path(token=SUB2_TOKEN, theme="light", slash=True):
+    parameters = {"theme": theme, "user_id": "1", "role": "admin", "ui_mode": "embedded"}
+    if token is not None:
+        parameters["token"] = token
+    return PREFIX + ("/admin/" if slash else "/admin") + "?" + urlencode(parameters)
 
 
 def http_request(base_url, path, method="GET", token=None, body=None):
@@ -99,6 +134,102 @@ class QuietHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+class AuthFixture:
+    """Small, mutable fake identity backend with real fixture-only JWT checks."""
+
+    def __init__(self, host="127.0.0.1", port=0):
+        self.host, self.port = host, port
+        self.server = None
+        self.thread = None
+        self.lock = threading.Lock()
+        self.calls = []
+        self.users = {1: {"role": "admin", "status": "active"},
+                      2: {"role": "user", "status": "active"},
+                      3: {"role": "admin", "status": "disabled"}}
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+    def set_user(self, user_id, **changes):
+        with self.lock:
+            self.users[user_id].update(changes)
+
+    def count(self):
+        with self.lock:
+            return len(self.calls)
+
+    def validate(self, token):
+        if len(token) > 8192:
+            raise ValueError("invalid fixture JWT")
+        pieces = token.split(".")
+        if len(pieces) != 3:
+            raise ValueError("invalid fixture JWT")
+
+        def decode(value):
+            return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+
+        header = json.loads(decode(pieces[0]))
+        if not isinstance(header, dict) or header.get("alg") != "HS256":
+            raise ValueError("invalid fixture JWT")
+        signature = hmac.new(JWT_SIGNING_KEY, (pieces[0] + "." + pieces[1]).encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(signature, decode(pieces[2])):
+            raise ValueError("invalid fixture JWT")
+        claims = json.loads(decode(pieces[1]))
+        if (not isinstance(claims, dict) or claims.get("fixture") != "decisionadaptor-local-only"
+                or type(claims.get("exp")) is not int or type(claims.get("nbf")) is not int
+                or claims["exp"] <= time.time() or claims["nbf"] > time.time()
+                or type(claims.get("user_id")) is not int or claims.get("token_version") != 1):
+            raise ValueError("invalid fixture JWT")
+        return claims
+
+    def start(self):
+        fixture = self
+
+        class Auth(QuietHandler):
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self.respond(200, {"status": "ok"})
+                    return
+                if self.path != "/api/v1/auth/me":
+                    self.respond(404, {"error": "unknown fixture endpoint"})
+                    return
+                user_id, user, session = None, None, None
+                try:
+                    authorization = self.headers.get("Authorization", "")
+                    if not authorization.startswith("Bearer "):
+                        raise ValueError("missing fixture JWT")
+                    claims = fixture.validate(authorization.removeprefix("Bearer "))
+                    user_id, session = claims["user_id"], claims.get("sid")
+                    with fixture.lock:
+                        current = fixture.users.get(user_id)
+                        if current and current["status"] == "active":
+                            user = {"id": user_id, **current}
+                except (ValueError, TypeError, UnicodeError, KeyError):
+                    pass
+                with fixture.lock:
+                    fixture.calls.append({"user_id": user_id, "session": session, "status": 200 if user else 401})
+                if user is None:
+                    self.respond(401, {"code": 401, "reason": "INVALID_TOKEN", "message": "Invalid fixture session"})
+                    return
+                self.respond(200, {"code": 0, "message": "success", "data": user})
+
+        self.server = ThreadingHTTPServer((self.host, self.port), Auth)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+
+
 class Fixture:
     def __init__(self, binary, host="127.0.0.1", port=0, artifacts=None):
         self.binary = Path(binary).resolve()
@@ -111,6 +242,7 @@ class Fixture:
         self.lock = threading.Lock()
         self.private = None
         self.log = None
+        self.auth = None
 
     def __enter__(self):
         try:
@@ -168,6 +300,8 @@ class Fixture:
                     headers={"X-Request-ID": request_id})
 
         upstream_port = self.run_server(ThreadingHTTPServer(("127.0.0.1", 0), Upstream))
+        self.auth = AuthFixture()
+        self.auth.start()
         self.adapter_port = free_port()
         self.adapter_url = f"http://127.0.0.1:{self.adapter_port}"
         # Do not inherit actual API keys, proxy variables, or application settings.
@@ -175,7 +309,9 @@ class Fixture:
         environment.update({"LISTEN_ADDR": f"127.0.0.1:{self.adapter_port}",
                             "OPENAI_BASE_URL": f"http://127.0.0.1:{upstream_port}/v1",
                             "OPENAI_API_KEYS": json.dumps(UPSTREAM_KEYS),
-                            "ADAPTER_API_KEY": ADAPTER_KEY, "ADMIN_API_KEY": ADMIN_KEY,
+                            "ADAPTER_API_KEY": ADAPTER_KEY,
+                            "SUB2API_BASE_URL": self.auth.base_url,
+                            "SUB2API_AUTH_TIMEOUT_MS": "3000",
                             "OPENAI_MODEL": MODEL, "DATA_DIR": str(self.data_dir),
                             "LOG_LEVEL": "info", "LOG_FORMAT": "json"})
         self.process = subprocess.Popen([str(self.binary)], env=environment, stdout=self.log, stderr=self.log)
@@ -198,9 +334,15 @@ class Fixture:
                     self.respond(204)
                     return
                 if path.path == "/harness":
-                    theme = parse_qs(path.query).get("theme", ["light"])[0]
+                    query = parse_qs(path.query)
+                    theme = query.get("theme", ["light"])[0]
                     theme = theme if theme in ("light", "dark") else "light"
-                    source = PREFIX + "/admin?theme=" + theme + "&token=" + SUB2_TOKEN + "&user_id=42"
+                    kind = query.get("kind", ["admin"])[0]
+                    token = {"admin": SUB2_TOKEN, "renewed": SUB2_RENEWED_TOKEN,
+                             "user": SUB2_USER_TOKEN, "forged-role": SUB2_FORGED_ROLE_TOKEN,
+                             "expired": SUB2_EXPIRED_TOKEN, "bad": SUB2_BAD_TOKEN,
+                             "none": None}.get(kind, SUB2_BAD_TOKEN)
+                    source = embedded_path(token, theme)
                     document = ("<!doctype html><html><head><meta charset=utf-8>"
                                 "<meta name=viewport content='width=device-width,initial-scale=1'>"
                                 "<title>Same-origin embedding fixture</title>"
@@ -216,7 +358,10 @@ class Fixture:
                     return
                 target = self.path[len(PREFIX):]
                 headers = {name: value for name, value in self.headers.items()
-                           if name.lower() not in ("host", "connection", "transfer-encoding")}
+                           if name.lower() not in ("host", "connection", "transfer-encoding",
+                                                  "cf-connecting-ip", "x-real-ip", "x-forwarded-for")}
+                for name in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+                    headers[name] = self.client_address[0]
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 connection = http.client.HTTPConnection("127.0.0.1", fixture.adapter_port, timeout=10)
                 try:
@@ -244,7 +389,7 @@ class Fixture:
                             audit_body(text), expected=expected)
 
     def state(self):
-        return request_json(self.base_url, PREFIX + "/admin/api/state", token=ADMIN_KEY)[0]
+        return request_json(self.base_url, PREFIX + "/admin/api/state", token=SUB2_TOKEN)[0]
 
     def seed_demo(self):
         self.audit()
@@ -254,11 +399,6 @@ class Fixture:
         self.audit()
 
     def close(self):
-        for server in reversed(self.servers):
-            server.shutdown()
-            server.server_close()
-        for thread in self.threads:
-            thread.join(timeout=2)
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -266,6 +406,13 @@ class Fixture:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
+        for server in reversed(self.servers):
+            server.shutdown()
+            server.server_close()
+        for thread in self.threads:
+            thread.join(timeout=2)
+        if self.auth is not None:
+            self.auth.close()
         if self.log is not None:
             self.log.close()
         if self.private is not None:
@@ -274,9 +421,24 @@ class Fixture:
 
 def self_test(fixture):
     assert (fixture.data_dir.stat().st_mode & 0o777) == 0o700
-    status, headers, _ = http_request(fixture.base_url, PREFIX + "/admin?token=" + SUB2_TOKEN)
-    assert status == 303 and headers["Location"] == "admin/"
-    request_json(fixture.base_url, PREFIX + "/admin/api/state?token=" + ADMIN_KEY, expected=401)
+    status, headers, _ = http_request(fixture.base_url, embedded_path(slash=False))
+    assert status == 303 and headers["Location"].startswith("admin/?")
+    redirected = parse_qs(urlsplit(headers["Location"]).query)
+    assert redirected == {"theme": ["light"], "token": [SUB2_TOKEN]}
+    request_json(fixture.base_url, PREFIX + "/admin/api/state?token=" + SUB2_TOKEN, expected=401)
+    for token, expected in ((ADAPTER_KEY, 401), (SUB2_USER_TOKEN, 403),
+                            (SUB2_FORGED_ROLE_TOKEN, 403), (SUB2_EXPIRED_TOKEN, 401),
+                            (SUB2_INACTIVE_TOKEN, 401), (SUB2_BAD_TOKEN, 401)):
+        request_json(fixture.base_url, PREFIX + "/admin/api/state", token=token, expected=expected)
+    before = fixture.auth.count()
+    fixture.state()
+    fixture.state()
+    assert fixture.auth.count() == before + 2, "Each management request must verify its Sub2API session"
+    fixture.auth.set_user(1, role="user")
+    try:
+        request_json(fixture.base_url, PREFIX + "/admin/api/state", token=SUB2_TOKEN, expected=403)
+    finally:
+        fixture.auth.set_user(1, role="admin")
     fixture.seed_demo()
     snapshot = fixture.state()
     assert snapshot["totals"]["requests"] == 5
@@ -286,23 +448,32 @@ def self_test(fixture):
     assert snapshot["totals"]["input_tokens"] == 111
     assert len(fixture.calls) == 5
     serialized = json.dumps(snapshot)
-    for private in [ADMIN_KEY, ADAPTER_KEY, *UPSTREAM_KEYS, AUDIT_TEXT, AUDIT_RULE]:
+    for private in [SUB2_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, AUDIT_TEXT, AUDIT_RULE]:
         assert private not in serialized
-    print("Fixture self-test passed: real adapter, prefix redirects, fake 200/429/401, private metadata.", flush=True)
+    print("Fixture self-test passed: online Sub2API verification, admin/user/expired/bad sessions, "
+          "no authorization cache, prefix redirects, real audits, private metadata.", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--binary", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18081)
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--seed-demo", action="store_true")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--auth-only", action="store_true", help="Run only the fake Sub2API for container acceptance")
     args = parser.parse_args()
     stopped = threading.Event()
     for name in (signal.SIGINT, signal.SIGTERM):
         signal.signal(name, lambda *_args: stopped.set())
+    if args.auth_only:
+        with AuthFixture(args.host, args.port) as auth:
+            print(json.dumps({"auth_url": auth.base_url, "fixture": "Sub2API identity only"}), flush=True)
+            stopped.wait()
+        return
+    if args.binary is None:
+        parser.error("--binary is required unless --auth-only is used")
     with Fixture(args.binary, args.host, args.port, args.artifacts) as fixture:
         if args.self_test:
             self_test(fixture)
@@ -310,7 +481,7 @@ def main():
         if args.seed_demo:
             fixture.seed_demo()
         print(json.dumps({"base_url": fixture.base_url, "admin_path": PREFIX + "/admin/",
-                          "iframe_path": "/harness", "fake_admin_key": ADMIN_KEY}), flush=True)
+                          "iframe_path": "/harness", "authentication": "fake Sub2API administrator session"}), flush=True)
         while not stopped.wait(1):
             if fixture.process.poll() is not None:
                 raise RuntimeError("Adapter exited; inspect adapter.log")

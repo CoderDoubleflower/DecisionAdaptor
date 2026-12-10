@@ -1,6 +1,6 @@
 services:
   decisions-adapter:
-    image: ${ADAPTER_IMAGE:-ghcr.io/coderdoubleflower/decisionadaptor:0.3.0}
+    image: ${ADAPTER_IMAGE:-ghcr.io/coderdoubleflower/decisionadaptor:0.4.0}
     container_name: decisions-adapter
     restart: unless-stopped
     env_file:

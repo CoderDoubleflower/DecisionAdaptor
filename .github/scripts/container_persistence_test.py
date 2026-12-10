@@ -5,11 +5,11 @@ import argparse
 import json
 from pathlib import Path
 
-from admin_fixture import ADMIN_KEY, request_json
+from admin_fixture import SUB2_TOKEN, request_json
 
 
 def state(base):
-    snapshot = request_json(base, "/admin/api/state", token=ADMIN_KEY)[0]
+    snapshot = request_json(base, "/admin/api/state", token=SUB2_TOKEN)[0]
     assert snapshot["persistence"]["enabled"] and snapshot["persistence"]["healthy"]
     assert snapshot["totals"]["requests"] == 0, "Management CRUD must not send or record an audit"
     return snapshot
@@ -28,15 +28,15 @@ def main():
     before = state(args.base_url)
     if args.phase == "prepare":
         assert len(before["keys"]) == 2
-        added = request_json(args.base_url, "/admin/api/keys", "POST", ADMIN_KEY,
+        added = request_json(args.base_url, "/admin/api/keys", "POST", SUB2_TOKEN,
                              {"name": "Container retained key", "key": "fixture-openai-only-container-retained"},
                              expected=201)[0]
-        deleted = request_json(args.base_url, "/admin/api/keys", "POST", ADMIN_KEY,
+        deleted = request_json(args.base_url, "/admin/api/keys", "POST", SUB2_TOKEN,
                                {"name": "Container deleted key", "key": "fixture-openai-only-container-deleted"},
                                expected=201)[0]
-        request_json(args.base_url, "/admin/api/keys/" + added["id"], "PATCH", ADMIN_KEY, {"enabled": False})
+        request_json(args.base_url, "/admin/api/keys/" + added["id"], "PATCH", SUB2_TOKEN, {"enabled": False})
         for key_id in (deleted["id"], before["keys"][0]["id"]):
-            request_json(args.base_url, "/admin/api/keys/" + key_id, "DELETE", ADMIN_KEY, expected=204)
+            request_json(args.base_url, "/admin/api/keys/" + key_id, "DELETE", SUB2_TOKEN, expected=204)
         after = state(args.base_url)
         assert len(after["keys"]) == 2
         assert next(key for key in after["keys"] if key["id"] == added["id"])["status"] == "disabled"

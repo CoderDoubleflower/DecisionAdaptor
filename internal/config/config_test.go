@@ -233,7 +233,7 @@ func TestErrorsDoNotDiscloseConfiguredValues(t *testing.T) {
 
 func TestLoadUsesProcessEnvironment(t *testing.T) {
 	for _, name := range []string{
-		"LISTEN_ADDR", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEYS", "OPENAI_KEY_COOLDOWN_MS", "ADMIN_API_KEY", "DATA_DIR", "TIMEOUT_MS", "MAX_REQUEST_BYTES", "MAX_RESPONSE_BYTES", "MAX_CONCURRENT_REQUESTS", "LOG_LEVEL", "LOG_FORMAT", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
+		"LISTEN_ADDR", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEYS", "OPENAI_KEY_COOLDOWN_MS", "SUB2API_BASE_URL", "SUB2API_AUTH_TIMEOUT_MS", "SUB2API_TRUSTED_PROXIES", "ADMIN_API_KEY", "DATA_DIR", "TIMEOUT_MS", "MAX_REQUEST_BYTES", "MAX_RESPONSE_BYTES", "MAX_CONCURRENT_REQUESTS", "LOG_LEVEL", "LOG_FORMAT", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
 	} {
 		t.Setenv(name, "")
 	}

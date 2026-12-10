@@ -51,7 +51,9 @@ type Config struct {
 	OpenAIKeyCooldown     time.Duration
 	OpenAIModel           string
 	AdapterAPIKey         string
-	AdminAPIKey           string
+	Sub2APIBaseURL        string
+	Sub2APIAuthTimeout    time.Duration
+	Sub2APITrustedProxies []netip.Prefix
 	DataDir               string
 	Timeout               time.Duration
 	MaxRequestBytes       int64
@@ -90,12 +92,11 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	cfg.OpenAIAPIKey = getenv("OPENAI_API_KEY")
-	cfg.AdminAPIKey = getenv("ADMIN_API_KEY")
+	if err := loadSub2APIConfig(getenv, &cfg); err != nil {
+		return Config{}, err
+	}
 	cfg.DataDir = getenv("DATA_DIR")
-	if cfg.AdminAPIKey != "" {
-		if len(cfg.AdminAPIKey) < 32 || !printableToken(cfg.AdminAPIKey, 4096) {
-			return Config{}, fmt.Errorf("ADMIN_API_KEY must be a printable ASCII token of 32 to 4096 bytes without whitespace")
-		}
+	if cfg.Sub2APIBaseURL != "" {
 		cfg.DataDir = value("DATA_DIR", "/data")
 	}
 	if cfg.DataDir != "" {
@@ -106,7 +107,7 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	}
 	// Management mode can start with an empty pool so the first key can be
 	// added in the UI. Environment keys are only seeds for a new state file.
-	if (cfg.AdminAPIKey == "" && cfg.DataDir == "") || cfg.OpenAIAPIKey != "" || getenv("OPENAI_API_KEYS") != "" {
+	if (cfg.Sub2APIBaseURL == "" && cfg.DataDir == "") || cfg.OpenAIAPIKey != "" || getenv("OPENAI_API_KEYS") != "" {
 		cfg.OpenAIAPIKeys, err = loadOpenAIKeys(cfg.OpenAIAPIKey, getenv("OPENAI_API_KEYS"))
 		if err != nil {
 			return Config{}, err
@@ -116,15 +117,9 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	if err := validateKey("ADAPTER_API_KEY", cfg.AdapterAPIKey); err != nil {
 		return Config{}, err
 	}
-	if cfg.AdminAPIKey != "" && cfg.AdminAPIKey == cfg.AdapterAPIKey {
-		return Config{}, fmt.Errorf("ADMIN_API_KEY and ADAPTER_API_KEY must be different")
-	}
 	for _, key := range cfg.OpenAIAPIKeys {
 		if key == cfg.AdapterAPIKey {
 			return Config{}, fmt.Errorf("OPENAI_API_KEY or any OPENAI_API_KEYS entry must be different from ADAPTER_API_KEY")
-		}
-		if key == cfg.AdminAPIKey {
-			return Config{}, fmt.Errorf("ADMIN_API_KEY must be different from all upstream keys")
 		}
 	}
 	cooldownMS, err := boundedInt("OPENAI_KEY_COOLDOWN_MS", value("OPENAI_KEY_COOLDOWN_MS", "60000"), 1000, 3600000)

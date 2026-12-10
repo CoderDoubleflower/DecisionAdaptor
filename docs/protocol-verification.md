@@ -1,12 +1,13 @@
 # 协议与接入核验记录
 
-核验日期：2026-12-09。本文记录开发前实际阅读的官方接口与仓库源码；它证明协议设计依据，不等同于使用真实账号完成了端到端联调。
+审计协议初次核验日期：2026-12-09；v0.4 的登录接入补充核验固定到下表的新提交。本文记录实际阅读的官方接口与仓库源码；它证明设计依据，不等同于使用真实账号完成端到端联调。
 
 ## 核验版本
 
 | 项目 | 版本或提交 |
 |---|---|
-| Sub2API | `87d122ded648e96a74bcdb1c5ab92fabd29cc1b5`，核验时的 main |
+| Sub2API 审计协议 | `87d122ded648e96a74bcdb1c5ab92fabd29cc1b5` |
+| Sub2API 自定义页面与登录 | `741c287a78c0d70dbfeaed0c7d2ee7a84f962495`，v0.4 核验时的 main |
 | LLM Proxy | `v0.6.2`，`38fe37a41a1240ed77adaaded524be7e247b9020` |
 | OpenAI Decisions | 核验日官方 API reference |
 | Go 构建镜像 | 官方 `golang:1.27.5-alpine`，运行兼容基线 Go 1.26 |
@@ -72,13 +73,13 @@
 
 [重试逻辑](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/content_moderation.go#L2011-L2054)在 Sub2API 内根据 `RetryCount` 执行。适配器自身不重试，并不消除调用方产生的重试。
 
-## v0.3 上游 Key 可用性切换与持久化
+## v0.4 上游 Key 可用性切换与持久化
 
 本节记录适配器自身的选择策略，依据为 [配置加载](../internal/config/config.go)、[Key 管理与选择](../internal/keyring/manager.go)、[持久化实现](../internal/keyring/persistence.go)和[上游调用](../internal/upstream/client.go)。这些 Key 仅用于适配器到 OpenAI 的链路；Sub2API 仍然使用一个 `ADAPTER_API_KEY` 调用同一接口。
 
-首次导入接受 `OPENAI_API_KEY` 单 Key，或者 `OPENAI_API_KEYS` JSON 数组，二者不能同时非空。非空数组含 1–128 个不同的 Key；任一上游 Key 与本地 `ADAPTER_API_KEY` 或 `ADMIN_API_KEY` 相同均被拒绝。`DATA_DIR` 非空时可以从空池启动，随后通过管理页面添加；`DATA_DIR` 和 `ADMIN_API_KEY` 都为空的内存模式仍要求配置上游 Key。
+首次导入接受 `OPENAI_API_KEY` 单 Key，或者 `OPENAI_API_KEYS` JSON 数组，二者不能同时非空。非空数组含 1–128 个不同的 Key；任一上游 Key 与本地 `ADAPTER_API_KEY` 相同均被拒绝。`DATA_DIR` 非空时可以从空池启动，随后通过管理页面添加；未启用管理且 `DATA_DIR` 为空的内存模式仍要求配置上游 Key。
 
-环境变量只在状态文件不存在时导入；文件已存在即采用保存列表，包括主动清空后的空列表。配置读取仍会校验非空种子变量的格式，建议在确认导入后将它们留空，不维护第二份列表。关闭 `ADMIN_API_KEY` 不关闭非空 `DATA_DIR` 的持久化，也不会将池切回环境变量。
+环境变量只在状态文件不存在时导入；文件已存在即采用保存列表，包括主动清空后的空列表。配置读取仍会校验非空种子变量的格式，建议在确认导入后将它们留空，不维护第二份列表。将 `SUB2API_BASE_URL` 留空关闭管理，不会关闭非空 `DATA_DIR` 的持久化，也不会将池切回环境变量。
 
 选择策略是持续使用当前可用 Key。只有当前 Key 不可用时，后续请求才从当前位置按列表顺序循环查找，跳过冷却、认证失败及手动停用项；新增 Key 追加到列表，删除会移出列表。已恢复的早期 Key 不抢占健康的当前 Key，因此没有按请求均摊或平均分流的承诺。在线变更不会取消已经发送的请求，旧请求完成也不会撤销后续的管理变更。
 
@@ -113,7 +114,7 @@ Sub2API 的参考 TypeSafe 客户端返回状态码但不解析 `Retry-After`；
 
 本项目只参考其中 System One 与 Decisions 的字段映射，用 Go 独立实现。与通用桥接器相比：
 
-- v0.3 的协议转换范围仍是 Sub2API 使用的文本 `noul` 类型，不支持 choice/score 或 criteria 扩展。
+- v0.4 的协议转换范围仍是 Sub2API 使用的文本 `noul` 类型，不支持 choice/score 或 criteria 扩展。
 - 按 `answer.name` 匹配，不依赖上游数组顺序。
 - 任何缺失、重复、未知、拒绝或非法概率导致整次失败。
 - 管理页面和本地 JSON 存储仅管理 Key 与调用元数据，不引入通用网关、数据库、Redis、模型调度、金额计费或模型重写。
@@ -122,29 +123,50 @@ Sub2API 的参考 TypeSafe 客户端返回状态码但不解析 `Retry-After`；
 
 ## Sub2API 自定义页面与管理认证
 
-### iframe、完整 URL 与主题
+本节固定于 Sub2API `741c287a78c0d70dbfeaed0c7d2ee7a84f962495`，以及本项目的 [认证实现](../internal/server/auth.go)、[管理路由](../internal/server/admin.go)、[配置验证](../internal/config/sub2api.go)和[管理页面](../internal/server/web/app.js)。
 
-[`CustomPageView.vue` 的 URL 模式](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L96-L121)将目标嵌入 iframe，并提供使用同一目标 URL 的外部打开按钮；iframe 没有 `sandbox` 属性。
+### iframe、完整 URL 与令牌续接
 
-[`buildEmbeddedUrl`](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/utils/embedded-url.ts#L16-L45)用 `new URL(baseUrl)` 创建地址，自动设置 `token`、`user_id`、`theme`、`lang`、`ui_mode=embedded`、`src_host`、`src_url`。URL 模式的自定义菜单不因 admin/user 可见性而改变这套逻辑；Markdown 模式走另一条渲染路径。builder 没有为相对路径提供 base，视图又[只接受 HTTP(S) 前缀](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L235-L259)，所以菜单必须配置完整 URL。
+[`CustomPageView.vue` 的 URL 模式](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/user/CustomPageView.vue#L96-L121)通过 iframe 嵌入目标，并提供使用同一 URL 的外部打开按钮；iframe 没有 `sandbox` 属性。
 
-父页面[监听根元素 class](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L424-L434)，根据 dark class 更新 `theme`，从而改变 iframe URL；该路径没有 `postMessage` 主题通知。适配器只读取 `theme=light|dark`，不依赖父页面 CSS 或脚本。
+[`buildEmbeddedUrl`](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/utils/embedded-url.ts#L16-L45)使用 `new URL(baseUrl)`，自动附带当前 `token`、`user_id`、`theme`、`lang`、`ui_mode=embedded`、`src_host`、`src_url`。URL 模式的管理员/用户菜单使用相同方法；Markdown 模式另行渲染。builder 没有为相对路径提供 base，视图又[只接受 HTTP(S) URL](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/user/CustomPageView.vue#L235-L259)，所以菜单应配置完整 HTTPS 地址。
 
-Sub2API 的 [CSP 中间件](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/server/middleware/security_headers.go#L52-L58)包含 `frame-src 'self'`，[自定义菜单来源收集](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/setting_public.go#L784-L834)还会加入所有菜单 HTTP(S) origin。适配器自身通过 `frame-ancestors 'self'` 和 `SAMEORIGIN` 限制嵌入来源；因此当前推荐同域 Caddy 子路径。
+同一段 computed `embeddedUrl` 依赖 `authStore.token`。Sub2API [performTokenRefresh](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/stores/auth.ts#L210-L223)续期后更新 access token，使 iframe src 更新并重新载入。适配器因此只接收当前 access token，不获取 refresh token、不读父窗口 localStorage，也不代替 Sub2API 续期。[主题监听](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/user/CustomPageView.vue#L424-L434)同样通过更新 URL 的 theme 参数工作，不是 postMessage 主题桥。
 
-### 菜单可见性与后端认证是两层边界
+Sub2API [CSP 中间件](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/server/middleware/security_headers.go#L52-L58)允许 `frame-src 'self'`，[菜单 origin 收集](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/setting_public.go#L784-L834)还加入菜单 HTTP(S) 来源。适配器的 `frame-ancestors 'self'` 和 `SAMEORIGIN` 要求同源嵌入，因此部署采用现有 Caddy 的同域子路径。
 
-设置页[支持 `visibility=admin`](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/admin/SettingsView.vue#L6834-L6877)，公开设置[过滤管理员菜单](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/handler/dto/settings.go#L610-L619)。但是自定义页[路由本身](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/router/index.ts#L411-L420)为 `requiresAuth:true`、`requiresAdmin:false`，且这些 UI 规则不能保护适配器的直接 URL。
+### 在线管理员鉴权
 
-本项目选择独立 `ADMIN_API_KEY`，所有管理 API 都通过 Authorization Bearer 验证；不接受 URL token，不信任 `user_id`，不调用 Sub2API 用户接口。Sub2API 自动添加的参数会在 HTML 返回前通过 303 清理，前端再次删除不需要的 query/hash。凭据成功验证后仅保存在按路径隔离的当前标签页 `sessionStorage`，不可用时回退内存；退出或 401 清除。实现见 [服务端](../internal/server/admin.go) 和 [前端](../internal/server/web/app.js)。
+设置页[支持管理员可见性](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/admin/SettingsView.vue#L6834-L6877)，公开设置[过滤 admin 菜单](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/handler/dto/settings.go#L610-L619)。但[自定义页路由](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/router/index.ts#L411-L420)仅要求登录，且菜单隐藏不能保护适配器 API，所以后端仍须验证当前管理员身份。
 
-研究过的 Sub2API [`GET /api/v1/auth/me`](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/server/routes/auth.go#L250-L260)有 JWT 中间件，成功响应通过 [当前用户 handler](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/handler/auth_handler.go#L422-L456)返回 `{code:0,data:{id,role,status,...}}`。但它还执行[会话 IP/UA 绑定](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/server/middleware/session_binding.go#L55-L103)：启用时，服务器代浏览器重放 JWT 若导致指纹变化，可能撤销会话家族并返回 401。该功能[默认关闭](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/backend/internal/service/setting_features.go#L242-L250)，但不能假设用户一定保持默认。当前独立管理密钥方案不重放 Sub2API JWT，也不需要改动该安全设置。
+v0.4 移除独立 `ADMIN_API_KEY`。前端从唯一、格式有效的 query token 捕获一次凭据，立即清理除合法主题外的 query/hash；token 仅保留在内存，后续 API 使用 Authorization Bearer。缺失、重复或非法 token 不进入管理页；不会把 query `user_id`、`role` 或 source URL 当作可信身份。管理 API 自身只接受 Bearer，不接受 query token。
+
+后端每次管理请求都访问固定 `SUB2API_BASE_URL` 下的 `GET /api/v1/auth/me`，没有授权缓存，拒绝重定向、限时读取并绕过环境出站代理。该端点[接入 JWT 中间件](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/server/routes/auth.go#L250-L259)，中间件[验证令牌、当前用户 active 状态、TokenVersion 和会话绑定](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/server/middleware/jwt_auth.go#L60-L98)。
+
+成功体由 [GetCurrentUser](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/handler/auth_handler.go#L422-L456)、[User DTO](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/handler/dto/types.go#L12-L25)和[标准响应包装](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/pkg/response/response.go#L15-L39)组成：`{code:0,data:{id,role,status,...}}`，没有 `data.user` 层。普通用户的 `/auth/me` 也可能成功，因此适配器还必须要求 `id>0`、`role=admin`、`status=active`。只有后端完成全部检查后，前端才显示管理数据。
+
+401 `invalid_sub2api_token` / `sub2api_context_mismatch` 和 403 `sub2api_admin_required` 会清除当前页面 token 和数据；503 `sub2api_auth_unavailable` 显示验证故障并允许重试内存 token。清理 URL 后独立刷新不会恢复登录，应从 Sub2API 父页面重新打开。适配器不另建密码或会话体系；实时验证遵从 Sub2API `/auth/me` 的实际有效性判断，并不把“撤销 refresh token”推断成所有已签发 access token 立即失效。
+
+### 会话绑定与代理契约
+
+Sub2API 的[绑定指纹](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/session_binding.go#L15-L33)由规范化的 IP、换行和 User-Agent 计算。启用绑定且 JWT 有 bnd 时，[指纹不匹配](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/server/middleware/session_binding.go#L55-L103)会撤销该会话家族的 refresh token、记录安全事件并返回 401。功能[默认关闭](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/service/setting_features.go#L242-L250)，但不能假定用户保持默认。
+
+适配器保留浏览器 User-Agent，只对 `SUB2API_TRUSTED_PROXIES` 内的直接来源采信客户端 IP 头，按 CF-Connecting-IP、X-Real-IP、X-Forwarded-For 的兼容规则选择有效地址，并向身份端点转发统一的规范化地址。默认可信范围为 loopback、RFC1918、IPv6 ULA，可以收窄；`none` 表示不采信转发头。bnd 预检只能拒绝明显的上下文不匹配，不能据此授权；即使匹配也必须在线验证签名及管理员身份。
+
+Sub2API 的 [IP 解析](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/backend/internal/pkg/ip/ip.go#L88-L172)先支持自定义 IP 头，默认标准头为 CF→Real→XFF，优先有效公网地址、保留私网回退。`security.trust_forwarded_ip_for_api_key_acl` 兼容设置开启时采用转发头；关闭时使用 Gin 的 `server.trusted_proxies` 链。
+
+因此：
+
+- 同域 Caddy 到适配器的路径应保留与 Sub2API 登录时一致的真实客户端 IP 和 UA。存在 CDN 时不能用边缘节点 IP 覆盖真实地址；应维护已有可信代理配置。
+- **若 Sub2API 关闭转发兼容模式且启用会话绑定，必须把适配器访问 Sub2API 的实际来源 IP/CIDR 加入 Sub2API 的 `server.trusted_proxies`，同时保留原 Caddy 等代理。**
+- 采用自定义 IP 头的部署，应在 Caddy 管理路径把可信解析后的真实地址映射为标准头。具体代理链未知时，不能保证任意部署的绑定解析完全一致。
+- 上下文失败应核对代理信任与转发，不建议关闭会话绑定。预检只减少明显不匹配的重放，不能代替端到端配置验证。
 
 ### Caddy 路径与日志
 
-推荐只匹配 `/decision-adaptor/admin` 和 `/decision-adaptor/admin/*`，通过 `uri strip_prefix /decision-adaptor` 转给内部 `/admin/`；不要把整个适配器监听端口代理到公网。相对资源和重定向保留外部前缀。语法依据为 Caddy 官方 [handle](https://caddyserver.com/docs/caddyfile/directives/handle) 和 [uri](https://caddyserver.com/docs/caddyfile/directives/uri)。
+只匹配 `/decision-adaptor/admin` 和 `/decision-adaptor/admin/*`，通过 `uri strip_prefix /decision-adaptor` 转给内部 `/admin/`；相对资源与跳转保留外部前缀，不公开 `/v1/systemone`。语法依据为 Caddy 官方 [handle](https://caddyserver.com/docs/caddyfile/directives/handle)、[uri](https://caddyserver.com/docs/caddyfile/directives/uri)与[请求头默认行为](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)。
 
-因为 Sub2API 的 token 在第一次请求中已经经过反向代理，服务端跳转和前端地址清理不能删除此前的访问日志。示例使用 `log_skip @decision_admin` 跳过该路径访问日志；[官方 log_skip 文档](https://caddyserver.com/docs/caddyfile/directives/log_skip)明确该指令在 2.8.0 前名为 `skip_log`。现有 Caddyfile 应局部合并并验证，保留其他站点与路径配置。
+初次 query token 已经过反向代理，因此 JS 地址清理不能删除此前日志。示例使用 `log_skip @decision_admin`，该指令在 2.8.0 前[名为 skip_log](https://caddyserver.com/docs/caddyfile/directives/log_skip)。现有 Caddyfile 应局部合并并验证，保留其他配置；前置 CDN/代理也应避免记录该路径的原始查询参数。
 
 ## 构建来源
 

@@ -2,8 +2,6 @@ package server
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -25,7 +23,7 @@ const adminBodyLimit = 32 << 10
 
 func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if s.cfg.AdminAPIKey == "" {
+	if s.cfg.Sub2APIBaseURL == "" {
 		writeError(w, 404, "request_error", "not_found", "Endpoint not found")
 		return
 	}
@@ -40,20 +38,26 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 405, "request_error", "method_not_allowed", "HTTP method not allowed")
 		return
 	}
-	// Sub2API adds its JWT and other identity fields to iframe URLs. Never use
-	// them for authentication or forward them. Drop them before serving HTML.
-	query := url.Values{}
-	if theme := r.URL.Query().Get("theme"); theme == "light" || theme == "dark" {
-		query.Set("theme", theme)
-	}
-	cleanQuery := query.Encode()
-	if r.URL.Path == "/admin" || (r.URL.Path == "/admin/" && r.URL.RawQuery != cleanQuery) {
-		location := "./"
-		if r.URL.Path == "/admin" {
-			location = "admin/"
+	// Preserve a unique bootstrap token through the slash redirect. The static
+	// /admin/ page consumes it and clears the URL; only API Bearer authorization
+	// can authenticate it. Never render the token into HTML or trust URL roles.
+	if r.URL.Path == "/admin" {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query["token"]) > 1 || len(query["theme"]) > 1 ||
+			(len(query["token"]) == 1 && !validSub2Token(query.Get("token"))) {
+			writeError(w, 400, "request_error", "invalid_sso_parameters", "Invalid Sub2API sign-in parameters")
+			return
 		}
-		if cleanQuery != "" {
-			location += "?" + cleanQuery
+		clean := url.Values{}
+		if token := query.Get("token"); token != "" {
+			clean.Set("token", token)
+		}
+		if theme := query.Get("theme"); theme == "light" || theme == "dark" {
+			clean.Set("theme", theme)
+		}
+		location := "admin/"
+		if encoded := clean.Encode(); encoded != "" {
+			location += "?" + encoded
 		}
 		// A relative Location retains an external reverse-proxy path prefix.
 		w.Header().Set("Location", location)
@@ -85,23 +89,13 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) adminAuthorized(r *http.Request) bool {
-	values := r.Header.Values("Authorization")
-	if len(values) != 1 {
-		return false
-	}
-	scheme, token, ok := strings.Cut(values[0], " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
-		return false
-	}
-	got := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare(got[:], s.adminHash[:]) == 1
-}
-
 func (s *Server) adminAPI(w http.ResponseWriter, r *http.Request) {
-	if !s.adminAuthorized(r) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="decisions-adapter-management"`)
-		writeError(w, 401, "authentication_error", "invalid_admin_key", "A valid management key is required")
+	token, failure := s.adminAuth.authorize(r)
+	if failure != nil {
+		if failure.status == http.StatusUnauthorized {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="sub2api-administrator"`)
+		}
+		writeError(w, failure.status, "authentication_error", failure.code, failure.message)
 		return
 	}
 	if r.URL.Path == "/admin/api/state" {
@@ -125,6 +119,10 @@ func (s *Server) adminAPI(w http.ResponseWriter, r *http.Request) {
 			Key  string `json:"key"`
 		}
 		if !decodeAdminBody(w, r, &input, "name", "key") {
+			return
+		}
+		if input.Key == token || strings.Contains(input.Name, token) {
+			writeError(w, 400, "management_error", "invalid_upstream_key", "Session credentials cannot be stored as an upstream key or name")
 			return
 		}
 		view, err := s.manager.Add(input.Name, input.Key)
@@ -153,6 +151,10 @@ func (s *Server) adminAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		if input.Name == nil && input.Enabled == nil {
 			writeError(w, 400, "request_error", "invalid_management_request", "Provide a name or enabled state")
+			return
+		}
+		if input.Name != nil && strings.Contains(*input.Name, token) {
+			writeError(w, 400, "management_error", "invalid_key_name", "Session credentials cannot be stored in key names")
 			return
 		}
 		view, err := s.manager.Update(id, input.Name, input.Enabled)

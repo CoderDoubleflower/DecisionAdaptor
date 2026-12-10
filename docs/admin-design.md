@@ -34,27 +34,32 @@
 
 ## 认证与嵌入边界
 
-**管理页面只使用独立的 `ADMIN_API_KEY`。** 它不调用 Sub2API 的身份接口，也不使用 Sub2API JWT、用户 ID、Cookie 或父页面存储中的登录信息。
+v0.4 复用 Sub2API 当前管理员登录，不提供额外管理密码输入框。初始状态卡片显示“正在验证管理员身份”，只有 `GET api/state` 成功且响应结构有效后才显示 dashboard。管理 API 的后端每次实时调用固定 `/api/v1/auth/me`，验证 active 管理员，不缓存授权结果；普通用户同样可能持有有效 JWT，不能仅检查 token 存在。
 
-成功调用 `GET api/state` 后，管理密钥保存在当前标签页的 `sessionStorage` 中，存储键包含页面 pathname；若浏览器拒绝该存储，则仅保留在当前 JavaScript 内存中。退出或任何管理请求返回 401 时，会清除已保存的管理密钥并返回登录页。管理密钥不进入 URL 或 `localStorage`。
+页面只在启动时捕获唯一的 `token`（1–8192 个可打印 ASCII 字符）和合法 `theme`，随后立即通过 `history.replaceState` 清理其余 query/hash。凭据仅保留在当前页面内存，不写入 sessionStorage/localStorage，不获取 refresh token，也不读取父窗口存储。唯一的旧存储操作是删除 v0.3 遗留的当前 pathname 对应管理凭据。后续请求使用相对 API 路径、Authorization Bearer、`credentials: omit`、`cache: no-store`、`redirect: error`、`referrerPolicy: no-referrer`。
 
-页面只读取 `theme=light|dark` 查询参数，随后通过 `history.replaceState` 删除其他参数及 hash。服务端也会先执行同样的 URL 清理跳转。前端 API 请求统一使用：
+| 状态 | 界面行为 |
+| --- | --- |
+| 首次验证中 | 状态卡片；dashboard 保持隐藏 |
+| 缺失或格式无效的 token | 提示从 Sub2API 管理员自定义页面进入，不发送无效身份请求 |
+| 401 登录失效或上下文不一致 | 停止轮询、清空 token 与管理数据，提示回 Sub2API 重新进入 |
+| 403 普通用户 | 提示需要管理员权限，清空 token 与数据 |
+| 503 身份服务不可用或首次网络故障 | 不显示管理数据，保留内存 token 供“重试验证” |
+| 结束管理 | 仅清除适配器当前页面会话，不退出 Sub2API |
 
-- 相对路径，例如 `api/state`、`api/keys/<id>`。
-- `Authorization: Bearer <ADMIN_API_KEY>`。
-- `credentials: omit`、`cache: no-store`、`redirect: error` 和 `referrerPolicy: no-referrer`。
-
-这使资源和接口能够在 `/admin/` 或经 Caddy 去掉前缀后的同域子路径运行。服务端的 CSP、Referrer-Policy、Cache-Control 和同源嵌入限制仍是必要的响应头；前端不是认证边界。服务端必须对每个管理 API 单独验证管理密钥。
+只有存在实际同源父窗口时才显示“从 Sub2API 重新打开”，用户点击后重新加载真实父页面；不信任 query 中的 src_url 作为跳转地址。独立刷新已经清理 URL 的页面没有 token，会显示进入指引。服务端固定身份源与每次授权检查是安全边界，前端状态和菜单可见性不能赋予权限。
 
 ### 与已核验 Sub2API 源码的关系
 
-依据 Sub2API 提交 `87d122ded648e96a74bcdb1c5ab92fabd29cc1b5`：
+依据提交 `741c287a78c0d70dbfeaed0c7d2ee7a84f962495`：
 
-- URL 模式的自定义页面会自动带上 `token`、`user_id`、`theme` 等参数，所以管理页面必须清除不需要的参数；见 [embedded-url.ts](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/utils/embedded-url.ts#L16-L45)。
-- iframe 没有 `sandbox`；见 [CustomPageView.vue](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L96-L121)。
-- 自定义页面只接受完整 HTTP(S) URL，不能在菜单配置中只填写站点相对路径；见 [URL 验证](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L245-L259)。
-- 主题变化通过更新 `theme` 参数和 iframe URL 实现，并非 `postMessage`；见 [主题监听](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/views/user/CustomPageView.vue#L424-L434)。页面重新载入后，可以复用同路径标签页中已保存的独立管理密钥。
-- 自定义菜单的 admin 可见性不能保护适配器的直接 URL；自定义页路由本身为 `requiresAuth: true`、`requiresAdmin: false`，见 [路由定义](https://github.com/Wei-Shaw/sub2api/blob/87d122ded648e96a74bcdb1c5ab92fabd29cc1b5/frontend/src/router/index.ts#L411-L420)。因此仍需独立后端认证。
+- URL 模式自定义页自动附带当前 token、theme 等参数，见 [embedded-url.ts](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/utils/embedded-url.ts#L16-L45)。配置必须使用完整 URL。
+- iframe 没有 sandbox，见 [iframe 标记](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/user/CustomPageView.vue#L96-L121)。本项目使用同源子路径和响应头约束嵌入。
+- [computed URL](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/user/CustomPageView.vue#L245-L253)依赖 authStore.token；父页面[续期后更新 token](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/stores/auth.ts#L210-L223)，iframe 会重新带入新 token，因此适配器不自行续期。
+- 主题变化同样通过 URL 更新，不依赖 postMessage，见 [主题监听](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/views/user/CustomPageView.vue#L424-L434)。
+- 自定义页[路由](https://github.com/Wei-Shaw/sub2api/blob/741c287a78c0d70dbfeaed0c7d2ee7a84f962495/frontend/src/router/index.ts#L411-L420)仅要求已登录；管理员菜单可见性不能保护适配器 API，仍需后端 active admin 检查。
+
+会话 IP/UA 绑定与代理信任条件详见 [协议核验记录](protocol-verification.md#会话绑定与代理契约)。不能假设所有 Caddy/CDN/自定义 IP 头部署天然具有一致的客户端上下文，也不应通过关闭绑定来掩盖配置错误。
 
 ## 操作与状态
 
@@ -82,7 +87,7 @@
 
 前端静态检查包括 JavaScript 语法、无内联脚本/事件/样式、无 HTML 字符串注入、无 `localStorage`、无第三方资源、DOM ID 与事件绑定一致。动态验收应覆盖：
 
-- 正确与错误管理密钥、401 自动退出、标签页存储不可用时的内存回退。
+- 管理员自动进入、普通用户 403、失效 token 401、上下文不匹配、身份服务异常重试、直接刷新无 token、父页面更新 token 后重新验证。
 - 同域子路径下的相对资源/API URL，以及 Sub2API 参数清理。
 - 新增、改名、启停、认证失败后重新启用、删除和重复提交防护。
 - 自动刷新期间保留编辑输入和键盘焦点，隐藏页面暂停读取。

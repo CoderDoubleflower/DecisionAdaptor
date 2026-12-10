@@ -283,17 +283,16 @@ func TestLegacyConstructorAllowsEmptyPoolWithoutHTTP(t *testing.T) {
 	}
 }
 
-func TestLegacyConstructorProtectsManagementCredentialIncludingEmptyFallback(t *testing.T) {
+func TestLegacyConstructorProtectsAdapterCredentialIncludingEmptyFallback(t *testing.T) {
 	for _, invalidInitialKey := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fallback-%v", invalidInitialKey), func(t *testing.T) {
 			cfg := testConfig("https://unused.example")
-			cfg.AdminAPIKey = "independent-private-management-credential-32-plus"
 			if invalidInitialKey {
 				cfg.OpenAIAPIKey = "invalid initial key with whitespace"
 			}
 			client := New(cfg)
 			defer client.CloseIdleConnections()
-			for _, forbidden := range []string{cfg.AdapterAPIKey, cfg.AdminAPIKey} {
+			for _, forbidden := range []string{cfg.AdapterAPIKey} {
 				if _, err := client.KeyManager().Add("Forbidden", forbidden); !errors.Is(err, keyring.ErrInvalidKey) {
 					t.Fatal("a local authentication credential could be added to the upstream pool")
 				}
@@ -305,21 +304,21 @@ func TestLegacyConstructorProtectsManagementCredentialIncludingEmptyFallback(t *
 			}
 			body := new(unreadBody)
 			client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if strings.Contains(r.Header.Get("Authorization"), cfg.AdminAPIKey) {
-					t.Error("management credential was forwarded upstream")
+				if strings.Contains(r.Header.Get("Authorization"), cfg.AdapterAPIKey) {
+					t.Error("adapter credential was forwarded upstream")
 				}
 				return &http.Response{
 					StatusCode: http.StatusInternalServerError,
-					Header:     http.Header{"X-Request-Id": []string{"req-" + cfg.AdminAPIKey}},
+					Header:     http.Header{"X-Request-Id": []string{"req-" + cfg.AdapterAPIKey}},
 					Body:       body,
 				}, nil
 			})
 			_, meta, failure := client.Decide(context.Background(), decisionRequest())
 			if failure == nil || meta.RequestID != "" || body.reads.Load() != 0 || body.closed.Load() != 1 {
-				t.Fatal("management credential echo or error body escaped sanitization")
+				t.Fatal("adapter credential echo or error body escaped sanitization")
 			}
-			if strings.Contains(fmt.Sprintf("%+v %+v", meta, failure), cfg.AdminAPIKey) {
-				t.Fatal("management credential escaped in metadata used for audit logging")
+			if strings.Contains(fmt.Sprintf("%+v %+v", meta, failure), cfg.AdapterAPIKey) {
+				t.Fatal("adapter credential escaped in metadata used for audit logging")
 			}
 		})
 	}

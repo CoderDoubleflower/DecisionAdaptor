@@ -15,16 +15,14 @@
     <section class="login-card" aria-labelledby="login-title">
       <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3 4.5 6v5.5c0 4.4 3.1 7.5 7.5 9.5 4.4-2 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></svg></div>
       <p class="eyebrow">DecisionAdaptor</p>
-      <h1 id="login-title">审核管理</h1>
-      <p class="muted login-intro">查看调用情况，管理 OpenAI 密钥。</p>
-      <form id="login-form">
-        <label for="admin-key">管理密钥</label>
-        <input id="admin-key" name="admin-key" type="password" autocomplete="current-password" spellcheck="false" required aria-describedby="login-help" placeholder="输入 ADMIN_API_KEY">
-        <p id="login-help" class="field-help">使用适配器的 ADMIN_API_KEY。此处不使用 Sub2API 登录令牌或 OpenAI 密钥。</p>
-        <p id="login-error" class="form-error" role="alert" hidden></p>
-        <button id="login-submit" class="button button-primary button-wide" type="submit">进入管理</button>
-      </form>
-      <p class="login-footnote">管理密钥仅保留在当前标签页，退出后清除。</p>
+      <h1 id="login-title" tabindex="-1">正在验证管理员身份</h1>
+      <p id="auth-description" class="muted login-intro" role="status">正在通过 Sub2API 验证当前登录，无需额外的管理密码。</p>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <div class="auth-actions">
+        <button id="auth-retry-button" class="button button-primary button-wide" type="button" hidden>重试验证</button>
+        <button id="auth-return-button" class="button button-secondary button-wide" type="button" hidden>从 Sub2API 重新打开</button>
+      </div>
+      <p class="login-footnote">请从 Sub2API 管理员自定义页面进入。登录失效后，请返回 Sub2API 重新登录。</p>
     </section>
   </main>
 
@@ -36,7 +34,7 @@
       </div>
       <div class="header-actions">
         <button id="refresh-button" class="button button-secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 11.6-2L20 8M4 16l2.4 3A7 7 0 0 0 18 17"/></svg><span>刷新</span></button>
-        <button id="logout-button" class="button button-quiet" type="button">退出</button>
+        <button id="logout-button" class="button button-quiet" type="button">结束管理</button>
       </div>
     </header>
 
