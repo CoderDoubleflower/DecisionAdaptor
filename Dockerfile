@@ -6,7 +6,7 @@ WORKDIR /src
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=0.4.1-dev
+ARG VERSION=0.4.2-dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 
@@ -21,7 +21,7 @@ RUN mkdir -p /out/data && chmod 0700 /out/data && \
       -o /out/adapter ./cmd/adapter
 
 FROM scratch
-ARG VERSION=0.4.1-dev
+ARG VERSION=0.4.2-dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 LABEL org.opencontainers.image.title="DecisionAdaptor" \

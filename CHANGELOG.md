@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.4.2 — 2026-12-10
+
+- 正式版的 `.env.example`、下载文件 `env.example` 和 Compose 默认镜像统一使用 `ghcr.io/coderdoubleflower/decisionadaptor:latest`。已有部署只需修改一次 `ADAPTER_IMAGE`，之后在部署目录运行 `docker compose up -d --pull always --no-build decisions-adapter` 即可更新。
+- 预发布版下载的 `env.example` 仍指向该预发布版本。可继续自行指定完整版本标签或镜像摘要。
+
 ## 0.4.1 — 2026-12-10
 
 - 明确的 Decisions 拒答改为 HTTP 400 `upstream_refusal`。已核验的 Sub2API 不再因此重试或冻结入口 Key 10 秒。该次审计仍失败，由 Sub2API 按错误策略放行，不生成虚构或部分评分。

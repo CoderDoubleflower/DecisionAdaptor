@@ -86,7 +86,12 @@ jobs:
             rm -rf "$bundle"
           done
           cp docker-compose.yml dist/docker-compose.yml
-          sed "s|^ADAPTER_IMAGE=.*|ADAPTER_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}|" \
+          # Stable installs follow latest. A prerelease must run its own image.
+          image_tag=latest
+          if [[ "$VERSION" == *-* ]]; then
+            image_tag="$VERSION"
+          fi
+          sed "s|^ADAPTER_IMAGE=.*|ADAPTER_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${image_tag}|" \
             .env.example > dist/env.example
           (cd dist && sha256sum *.tar.gz *.zip docker-compose.yml env.example > SHA256SUMS)
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4

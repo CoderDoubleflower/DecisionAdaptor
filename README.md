@@ -17,7 +17,7 @@
 - 支持 `linux/amd64`、`linux/arm64` 的 Docker 构建和发布工作流。
 - 运行镜像采用 `scratch`、静态二进制及 CA 证书，以非 root 用户运行。
 - 默认加入现有 Sub2API 的 Docker 网络，并只将端口映射到宿主机 `127.0.0.1:18080`，供本机 Caddy 访问；不直接绑定公网地址。
-- 默认部署使用固定版本的 GHCR 镜像；服务器只需 `docker-compose.yml` 和 `.env` 两个文件，无需源码或 Go 编译器。镜像和下载文件对应同一个 Release。
+- 默认使用 GHCR 的 `latest` 稳定版镜像。服务器只需 `docker-compose.yml` 和 `.env`，无需源码或 Go 编译器。升级时只需[重新拉取并启动](#升级镜像)。
 - 自动化测试使用模拟上游，不需要真实 OpenAI API Key。真实 OpenAI、Sub2API 和用户 Caddy 环境尚需部署后联调；CI 和发布结果以对应提交的实际记录为准。
 
 **v0.4.1 起，明确拒答返回 HTTP 400 `upstream_refusal`。** 核验版本的 Sub2API 收到 400 后停止该次重试，不会因此冻结 `ADAPTER_API_KEY`。这次请求仍未获得审核评分，Sub2API 在审计 API 失败时会放行当前请求，包括同步 `pre_block` 模式。适配器不会用虚构的概率补齐结果。[冻结与重试依据](docs/protocol-verification.md#sub2api-对适配器-key-的冻结) · [审计失败处理](docs/protocol-verification.md#sub2api-审计失败的行为)
@@ -28,21 +28,21 @@
 
 需要 Linux Docker 主机及 Docker Compose v2；已有支持 TypeSafe 内容审计的 Sub2API。审计链路不需要 GPU 或反向代理，也不需要修改 Sub2API 主程序。若要把管理页面嵌入 Sub2API，可按后文为现有 Caddy 增加一个同源子路径。
 
-以下以 `v0.4.1` 发布产物为目标。执行前请在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 确认对应版本及镜像已发布；本文不把文档更新视为发布成功的证明。首次部署时只下载两个配置文件：
+首次部署可从[最新正式版](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/latest)下载两个配置文件。已有部署请直接阅读[升级镜像](#升级镜像)。
 
 ```bash
 mkdir -p decisions-adapter
 cd decisions-adapter
 curl --fail --location --output docker-compose.yml \
-  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.1/docker-compose.yml
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/latest/download/docker-compose.yml
 if [ ! -e .env ]; then
   curl --fail --location --output .env \
-    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.1/env.example
+    https://github.com/CoderDoubleflower/DecisionAdaptor/releases/latest/download/env.example
 fi
 chmod 600 .env
 ```
 
-环境变量模板下载后直接命名为 `.env`；上面的命令会保留已有 `.env`。也可以从 [v0.4.1 Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases/tag/v0.4.1) 手动下载 `docker-compose.yml` 和 `env.example`，将后者改名为 `.env`。已有部署请先阅读升级章节，不要覆盖现有凭据。
+手动下载时，将 `env.example` 改名为 `.env`。上面的命令会保留已有的 `.env`。
 
 确认现有 Sub2API 所在网络。以下容器名按实际情况调整：
 
@@ -60,7 +60,7 @@ docker inspect "$SUB2API_CONTAINER" --format '{{json .NetworkSettings.Networks}}
 
 ```dotenv
 SUB2API_NETWORK=sub2api_default
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.1
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:latest
 ADAPTER_ADMIN_PORT=18080
 
 OPENAI_BASE_URL=https://api.openai.com/v1
@@ -103,8 +103,7 @@ OPENAI_KEY_COOLDOWN_MS=60000
 ### 3. 拉取镜像并启动
 
 ```bash
-docker compose pull
-docker compose up -d
+docker compose up -d --pull always --no-build decisions-adapter
 docker compose ps
 docker compose exec -T decisions-adapter /adapter healthcheck
 docker compose logs --tail=100 decisions-adapter
@@ -229,7 +228,7 @@ JWT 含 `bnd` 时，适配器会先检查明显的上下文不匹配，返回 `s
 | `HTTPS_PROXY` | 空 | 可选 HTTPS 上游代理 |
 | `NO_PROXY` | 空 | 不经过代理的主机、IP、CIDR，可用逗号分隔 |
 | `SUB2API_NETWORK` | 无 | Compose 使用的现有 Docker 网络名 |
-| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:0.4.1` | Compose 使用的发布镜像；可固定其他版本标签或 digest |
+| `ADAPTER_IMAGE` | `ghcr.io/coderdoubleflower/decisionadaptor:latest` | 默认跟随正式版，也可以指定版本标签或镜像摘要 |
 | `ADAPTER_ADMIN_PORT` | `18080` | Compose 映射到宿主机 `127.0.0.1` 的端口；修改后同步调整主机 Caddy upstream |
 
 支持 Go 标准代理环境变量及其小写形式；大写优先。程序在启动时检查配置，非法配置直接退出。`OPENAI_BASE_URL` 禁止 URL 内凭据、query 和 fragment；末尾斜杠会规范化。不允许请求调用者覆盖上游地址或上游鉴权。
@@ -507,31 +506,32 @@ BACKUP_DIR="$(mktemp -d ../decisionadaptor-backup.XXXXXXXX)"
 
 ## 七、升级与回滚
 
-### 从 0.4.0 升级到 0.4.1
+**日常更新请直接看[升级镜像](#升级镜像)。** 以下各节记录旧版迁移要求。从 0.4.0 或更早版本直接升级到新稳定版时，也要先核对数据卷备份和登录配置。
+
+### 从 0.4.0 升级到当前稳定版
 
 先按[备份数据卷](#备份数据卷)保存配置和旧版 `state.json`，记下备份目录。**v0.4.1 能读取旧记录，v0.4.0 会拒绝含新增字段的状态文件。** 恢复旧镜像前须先恢复对应备份。备份未成功时先排查原因。
 
-在现有 `.env` 中仅更新 `ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.1`，保留现有项目、网络、Caddy 路径和数据卷，无需重新导入上游 Key。确认版本已发布后执行以下命令。
+在现有 `.env` 中仅更新 `ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:latest`，保留现有项目、网络、Caddy 路径和数据卷，无需重新导入上游 Key。确认版本已发布后执行以下命令。
 
 ```bash
-docker compose pull decisions-adapter
-docker compose up -d --no-build decisions-adapter
+docker compose up -d --pull always --no-build decisions-adapter
 docker compose exec -T decisions-adapter /adapter healthcheck
 ```
 
 从 Sub2API 管理菜单重新打开页面，检查版本和 Key 列表。只有升级后新发生的拒答才应显示 400 和诊断信息。旧版已触发的入口 Key 冻结由 Sub2API 自己到期解除。
 
-### 从 0.3.0 升级到 0.4.1
+### 从 0.3.0 升级到当前稳定版
 
 保留现有 `.env`、Compose 项目和 `adapter-data` 数据卷，先按上一章备份配置与数据。新版本能读取已有状态，无需重新导入 OpenAI Key。
 
 1. 从已有 `.env` 删除旧 `ADMIN_API_KEY`。v0.4 不再识别它，也不会要求用户输入新的管理密码。
-2. 将 `ADAPTER_IMAGE` 改为 `ghcr.io/coderdoubleflower/decisionadaptor:0.4.1`。
+2. 将 `ADAPTER_IMAGE` 改为 `ghcr.io/coderdoubleflower/decisionadaptor:latest`。
 3. 加入适配器可访问的 `SUB2API_BASE_URL` 与身份超时。保留原 `ADAPTER_API_KEY`、`DATA_DIR`、网络、模型、上游地址和代理配置。
 4. 核对前文的真实客户端 IP/UA 转发与可信代理条件。已有正确的 Caddy 同源路径与管理员菜单可以继续使用。
 
 ```dotenv
-ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:0.4.1
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:latest
 SUB2API_BASE_URL=http://sub2api:8080
 SUB2API_AUTH_TIMEOUT_MS=3000
 DATA_DIR=/data
@@ -541,8 +541,7 @@ DATA_DIR=/data
 
 ```bash
 docker image tag "$(docker inspect --format '{{.Image}}' decisions-adapter)" decisionadaptor:rollback
-docker compose pull
-docker compose up -d
+docker compose up -d --pull always --no-build decisions-adapter
 docker compose exec -T decisions-adapter /adapter healthcheck
 docker compose logs --tail=100 decisions-adapter
 ```
@@ -551,14 +550,14 @@ docker compose logs --tail=100 decisions-adapter
 
 ### 从 0.2.0 或更早版本升级
 
-这些版本还没有管理数据卷。先备份当前 `.env`、Compose 和镜像，再下载 v0.4.1 的新 Compose，它包含专用卷和本机端口映射：
+这些版本还没有管理数据卷。先备份当前 `.env`、Compose 和镜像，再下载最新正式版的 Compose，它包含专用卷和本机端口映射：
 
 ```bash
 cp .env .env.before-0.4
 cp docker-compose.yml docker-compose.yml.before-0.4
 chmod 600 .env.before-0.4
 curl --fail --location --output docker-compose.yml \
-  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/download/v0.4.1/docker-compose.yml
+  https://github.com/CoderDoubleflower/DecisionAdaptor/releases/latest/download/docker-compose.yml
 ```
 
 不要下载新模板覆盖 `.env` 中的真实凭据。在原配置中加入上述 Sub2API 登录配置与 `DATA_DIR=/data`，保留原单/多 Key 环境变量作为首次导入种子，以及原 `ADAPTER_API_KEY`、网络、模型和代理。首次启动会创建状态文件并导入；以后以数据卷中的列表为准，包括主动清空后的空池。按上一节拉取启动，再配置 Caddy 子路径与管理员自定义菜单。
@@ -567,30 +566,39 @@ curl --fail --location --output docker-compose.yml \
 
 ### 升级镜像
 
-后续升级先按上一章备份配置和数据卷，并保留当前正在使用的镜像供回滚：
+从 v0.4.2 起，正式版默认使用 `latest`。如果现有 `.env` 还写着版本号，只需要把这一项改一次，原有的 Compose 文件可以继续使用。
+
+```dotenv
+ADAPTER_IMAGE=ghcr.io/coderdoubleflower/decisionadaptor:latest
+```
+
+发布新版本不会自动替换服务器上的容器。需要更新时，在当前部署目录运行以下命令。Compose 会拉取镜像，镜像有变化时更新容器，继续使用原来的数据卷。
 
 ```bash
-cp .env .env.backup
-cp docker-compose.yml docker-compose.yml.backup
-chmod 600 .env.backup
+docker compose up -d --pull always --no-build decisions-adapter
+```
+
+核对正在运行的版本。若调整过管理端口，请将 `18080` 替换成实际端口。
+
+```bash
+curl -fsS http://127.0.0.1:18080/version
+```
+
+如果希望固定版本，可将 `ADAPTER_IMAGE` 设为完整版本标签或 [Release](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 中的镜像摘要。若新版本涉及配置或数据格式迁移，请按发布说明操作。
+
+### 保留回滚版本
+
+需要保留旧版本时，先按上一章[备份配置和数据卷](#备份数据卷)，在拉取前为当前镜像另设本机标签。
+
+```bash
 docker image tag "$(docker inspect --format '{{.Image}}' decisions-adapter)" decisionadaptor:rollback
 ```
 
-在 [Releases](https://github.com/CoderDoubleflower/DecisionAdaptor/releases) 选择已发布的新版本，查看变更说明。将 `.env` 的 `ADAPTER_IMAGE` 改为该版本的镜像标签或发布说明中的完整 digest，然后执行：
-
-```bash
-docker compose pull
-docker compose up -d
-docker compose exec -T decisions-adapter /adapter healthcheck
-```
-
-如果新版本要求调整 Compose，同步下载该 Release 的 `docker-compose.yml`，并与备份核对你自己的网络、端口及超时修改。环境变量模板只用于对照新增配置，不要覆盖当前 `.env` 中的密钥。
-
-检查版本、日志，并重新进行 Sub2API API Key 测试。确认联调通过前保留备份和回滚镜像。生产部署建议固定完整版本标签或 `ghcr.io/…@sha256:…`，不要只依赖 `latest`。
+如备份中的 `ADAPTER_IMAGE` 使用 `latest`，回滚时还需指定旧版本的标签、摘要或 `decisionadaptor:rollback`。只恢复原来的 `.env` 仍会跟随最新正式版。
 
 ### 回滚镜像
 
-**从 0.4.1 回退至 0.4.0 或 0.3.0** 时，要匹配旧版的[严格字段检查](https://github.com/CoderDoubleflower/DecisionAdaptor/blob/v0.4.0/internal/keyring/persistence.go#L83-L94)。恢复备份会撤销备份之后的密钥和统计变更，包括可能重新启用期间已停用或删除的 Key。先核对变更，另存当前状态，再恢复目标版本的备份。以下示例适用于上文的默认 root 部署，在原目录执行，将目录名换成实际值。
+**从 0.4.1 或更高版本回退至 0.4.0 或 0.3.0** 时，要匹配旧版的[严格字段检查](https://github.com/CoderDoubleflower/DecisionAdaptor/blob/v0.4.0/internal/keyring/persistence.go#L83-L94)。恢复备份会撤销备份之后的密钥和统计变更，包括可能重新启用期间已停用或删除的 Key。先核对变更，另存当前状态，再恢复目标版本的备份。以下示例适用于上文的默认 root 部署，在原目录执行，将目录名换成实际值。
 
 ```bash
 (
@@ -680,16 +688,16 @@ CI 在分支提交和 PR 上运行 Go 1.26/1.27 测试、race、vet、格式检�
 1. 提供可单独下载的 `docker-compose.yml` 和 `env.example` 部署文件，同时生成完整源码压缩包、两个架构的 Linux 二进制压缩包及 SHA256 校验文件。
 2. 构建并发布双架构 GHCR 镜像。
 3. 创建 GitHub Release，附产物及镜像 digest。
-4. 稳定版本提供完整版本、主次版本和 `latest` 标签；预发布版本不会覆盖稳定 `latest`。
+4. 稳定版本提供完整版本、主次版本和 `latest` 标签，下载的 `env.example` 使用 `latest`。预发布版本的模板固定到对应预发布标签，不覆盖稳定 `latest`。
 
 仓库维护者确认版本已准备好后，可执行例如：
 
 ```bash
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.4.2
+git push origin v0.4.2
 ```
 
-也可以从准备好的提交创建 `release/v0.4.1` 发布分支。工作流会使用该提交构建镜像，并在创建 Release 时生成对应的 `v0.4.1` 标签；如果标签已存在，分支发布会停止，避免重复发布该版本。
+也可以从准备好的提交创建 `release/v0.4.2` 发布分支。工作流会使用该提交构建镜像，并在创建 Release 时生成对应的 `v0.4.2` 标签；如果标签已存在，分支发布会停止，避免重复发布该版本。
 
 以上操作会触发实际发布；仅创建源码或推送普通分支不会发布镜像。工作流使用仓库的 `GITHUB_TOKEN`，不需要把 OpenAI API Key 放到 GitHub Secrets 中。
 
