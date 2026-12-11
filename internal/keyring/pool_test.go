@@ -272,3 +272,24 @@ func TestPoolConcurrentUpdatesKeepLongestCooldownAndDisabledState(t *testing.T) 
 		t.Fatal("concurrent status updates lost disabled state")
 	}
 }
+
+func TestAlternativeExcludesReaddedCredential(t *testing.T) {
+	p := newKeyPool([]string{"secret-a"}, time.Minute, newFakeClock().Now)
+	original := p.leases[0]
+	if err := p.manager.Delete(original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.manager.Add("Replacement", original.Secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.manager.SelectAlternative(original); ok {
+		t.Fatal("selected the same credential under a new ID")
+	}
+	other, err := p.manager.Add("Backup", "secret-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key, ok := p.manager.SelectAlternative(original); !ok || key.ID != other.ID {
+		t.Fatal("did not select the distinct backup")
+	}
+}

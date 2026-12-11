@@ -1,4 +1,4 @@
-// Package upstream performs one bounded Decisions request per audit.
+// Package upstream performs time-bounded Decisions audits with key failover.
 package upstream
 
 import (
@@ -32,11 +32,12 @@ func (e *Error) Error() string { return e.Message }
 
 type Metadata struct {
 	bridge.ResponseMetadata
-	StatusCode int
-	RequestID  string
-	Duration   time.Duration
-	KeyID      string
-	KeyState   string
+	StatusCode   int
+	RequestID    string
+	Duration     time.Duration
+	KeyID        string
+	KeyState     string
+	FailoverFrom *keyring.FailedAttempt
 }
 
 type Client struct {
@@ -107,24 +108,58 @@ func (c *Client) CloseIdleConnections() { c.httpClient.CloseIdleConnections() }
 // the HTTP client. Administrative changes apply to subsequent selections.
 func (c *Client) KeyManager() *keyring.Manager { return c.keys }
 
-// Decide returns success only after the entire response has passed bridge
-// validation. It deliberately has no retry, cache, or partial-result path.
+// Decide allows one different key only after an explicit key failure. Both
+// attempts share the caller's deadline and the configured audit timeout.
 func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (result *bridge.SystemOneResponse, meta Metadata, failure *Error) {
 	start := time.Now()
 	defer func() { meta.Duration = time.Since(start) }()
+	if timeout := c.httpClient.Timeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	body, err := json.Marshal(decision)
 	if err != nil {
 		return nil, meta, newError(http.StatusInternalServerError, "request_encoding_failed", "Could not encode the upstream request")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, meta, newError(http.StatusInternalServerError, "upstream_configuration_error", "Could not create the upstream request")
 	}
 	key, retryAfter, available := c.keys.Select()
 	if !available {
 		failure := newError(http.StatusServiceUnavailable, "upstream_keys_unavailable", "No upstream API key is currently available")
 		failure.RetryAfter = retryAfter
 		return nil, meta, failure
+	}
+	result, meta, failure = c.attempt(ctx, key, body, decision.Questions)
+	if !keyring.IsKeyFailure(meta.StatusCode) {
+		return result, meta, failure
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, meta, transportError(ctx, err)
+	}
+	if next, ok := c.keys.SelectAlternative(key); ok {
+		first := &keyring.FailedAttempt{KeyID: key.ID, StatusCode: meta.StatusCode, DurationMS: time.Since(start).Milliseconds()}
+		result, meta, failure = c.attempt(ctx, next, body, decision.Questions)
+		meta.FailoverFrom = first
+		if !keyring.IsKeyFailure(meta.StatusCode) {
+			return result, meta, failure
+		}
+	}
+	// Sub2API freezes its only adapter credential for every HTTP error
+	// except 400. Do not signal a pool outage while another audit can run.
+	if recovery, ready, count := c.keys.Availability(); ready {
+		failure = newError(http.StatusBadRequest, "upstream_failover_exhausted", "No further upstream key attempts allowed for this audit")
+	} else if count > 1 && meta.StatusCode == http.StatusTooManyRequests {
+		// Another key may recover before this one's Retry-After. Preserve
+		// the sanitized upstream header for legacy single-key deployments.
+		failure.RetryAfter = recovery
+	}
+	return nil, meta, failure
+}
+
+// Each attempt owns its request body reader, response lifetime and metadata.
+func (c *Client) attempt(ctx context.Context, key keyring.Lease, body []byte, questions []bridge.DecisionQuestion) (result *bridge.SystemOneResponse, meta Metadata, failure *Error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, meta, newError(http.StatusInternalServerError, "upstream_configuration_error", "Could not create the upstream request")
 	}
 	meta.KeyID = key.ID
 	// A concurrent failure can make this key unavailable while this request
@@ -153,6 +188,9 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	if resp.StatusCode != http.StatusOK {
 		// Do not read, return, or log an upstream error body. It can echo input.
 		switch {
+		case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusUnprocessableEntity:
+			// Only 400 terminates Sub2API retries without freezing its key.
+			failure = newError(http.StatusBadRequest, "upstream_invalid_request", "Upstream rejected the decision request")
 		case resp.StatusCode == http.StatusTooManyRequests:
 			failure = newError(http.StatusTooManyRequests, "upstream_rate_limited", "Upstream rate limit exceeded")
 			failure.RetryAfter = safeRetryAfter(resp.Header.Get("Retry-After"))
@@ -175,7 +213,7 @@ func (c *Client) Decide(ctx context.Context, decision *bridge.DecisionRequest) (
 	if int64(len(responseBody)) > c.maxResponseBytes {
 		return nil, meta, responseTooLarge()
 	}
-	result, meta.ResponseMetadata, err = bridge.DecodeResponse(responseBody, decision.Questions)
+	result, meta.ResponseMetadata, err = bridge.DecodeResponse(responseBody, questions)
 	if err != nil {
 		var invalid *bridge.ValidationError
 		if errors.As(err, &invalid) {

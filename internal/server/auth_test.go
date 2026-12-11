@@ -125,7 +125,8 @@ func TestSub2AuthenticationStrictSuccessEnvelopeAndFixedFailures(t *testing.T) {
 		{"ambiguous role", `{"code":0,"data":{"id":1,"role":"user","role":"admin","status":"active"}}`, 200, 503, "sub2api_auth_unavailable"},
 		{"trailing document", activeAdminIdentity + `{}`, 200, 503, "sub2api_auth_unavailable"},
 		{"invalid UTF8", activeAdminIdentity + string([]byte{0xff}), 200, 503, "sub2api_auth_unavailable"},
-		{"too large", activeAdminIdentity + strings.Repeat(" ", maxSub2AuthResponseBytes), 200, 503, "sub2api_auth_unavailable"},
+		{"at size limit", activeAdminIdentity + strings.Repeat(" ", (256<<10)-len(activeAdminIdentity)), 200, 200, ""},
+		{"too large", activeAdminIdentity + strings.Repeat(" ", (256<<10)+1-len(activeAdminIdentity)), 200, 503, "sub2api_auth_unavailable"},
 		{"unauthorized", adminSecret, 401, 401, "invalid_sub2api_token"},
 		{"forbidden", adminSecret, 403, 403, "sub2api_admin_required"},
 		{"rate limited", adminSecret, 429, 503, "sub2api_auth_unavailable"},
@@ -290,6 +291,11 @@ func TestSub2BindingPrecheckOnlyDeniesAndNeverAuthorizesClaims(t *testing.T) {
 	}{
 		{"matching forged admin", `{"role":"admin","sid":"session","bnd":"944a98c2ceb41c6a4ace5dbe7255a334"}`, "Fixture Browser", false},
 		{"trimmed UA", `{"bnd":"944a98c2ceb41c6a4ace5dbe7255a334"}`, "  Fixture Browser  ", false},
+		{"invalid UTF-8 removed", `{"bnd":"944a98c2ceb41c6a4ace5dbe7255a334"}`, "Fixture \xffBrowser", false},
+		{"trim before byte limit", `{"bnd":"18eb795318dde001c47f8b44f936ffb4"}`, "  " + strings.Repeat("a", 509) + "花tail", false},
+		{"split rune dropped", `{"bnd":"a305c36ec8796c638e8cfd96becdc9d4"}`, strings.Repeat("a", 510) + "花tail", false},
+		{"trim after byte limit", `{"bnd":"a305c36ec8796c638e8cfd96becdc9d4"}`, strings.Repeat("a", 510) + "  tail", false},
+		{"last bound byte differs", `{"bnd":"654d24386fcfe21c4cc7e5d42c1a2496"}`, strings.Repeat("a", 511) + "btail", true},
 		{"other UA", `{"bnd":"944a98c2ceb41c6a4ace5dbe7255a334"}`, "Different Browser", true},
 		{"other IP without SID", `{"bnd":"40d9adaae4947b0c97dc4a5a3bbb2826"}`, "Fixture Browser", true},
 		{"unbound", `{"role":"admin","bnd":""}`, "Fixture Browser", false},
@@ -313,6 +319,24 @@ func TestSub2BindingPrecheckOnlyDeniesAndNeverAuthorizesClaims(t *testing.T) {
 				t.Fatal("matching or absent binding skipped online authentication")
 			}
 		})
+	}
+}
+
+func TestSub2AuthenticationLongUserAgentAndInlineAvatar(t *testing.T) {
+	ua := strings.Repeat("a", 512) + " browser extension"
+	bearer := fakeClaimsToken(`{"bnd":"654d24386fcfe21c4cc7e5d42c1a2496"}`)
+	auth := testSub2Authenticator(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() != ua {
+			t.Error("local binding normalization changed the forwarded User-Agent")
+		}
+		avatar := base64.StdEncoding.EncodeToString(make([]byte, 100<<10))
+		_, _ = io.WriteString(w, `{"code":0,"data":{"id":7,"role":"admin","status":"active","avatar_url":"data:image/png;base64,`+avatar+`"}}`)
+	}, nil)
+	r := sub2AuthRequest()
+	r.Header.Set("User-Agent", ua)
+	r.Header.Set("Authorization", "Bearer "+bearer)
+	if token, failure := auth.authorize(r); failure != nil || token != bearer {
+		t.Fatalf("valid bound admin rejected: %+v", failure)
 	}
 }
 

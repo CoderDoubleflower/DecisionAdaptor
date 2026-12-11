@@ -46,11 +46,11 @@ func DecodeResponse(data []byte, questions []DecisionQuestion) (*SystemOneRespon
 	}
 	var answers []json.RawMessage
 	if raw, present := fields["answers"]; present {
-		if err := json.Unmarshal(raw, &answers); err != nil || answers == nil {
+		if err := json.Unmarshal(raw, &answers); err != nil {
 			return nil, meta, invalid("upstream_invalid_answers", "Upstream answers must be an array")
 		}
 	}
-	// An explicit refusal of the whole request may omit the answer list.
+	// A whole-request refusal may omit answers or use null or an empty array.
 	// If any answers are returned, all of them must satisfy the contract.
 	if top.Refused && len(answers) == 0 {
 		return nil, meta, invalid("upstream_refusal", "Upstream refused the decision request")
@@ -71,9 +71,6 @@ func DecodeResponse(data []byte, questions []DecisionQuestion) (*SystemOneRespon
 	}
 	if top.Refused || meta.RefusalCount != 0 {
 		return nil, meta, invalid("upstream_refusal", "Upstream refused to answer a question")
-	}
-	if meta.UsageStatus == "invalid" {
-		return nil, meta, invalid("upstream_invalid_usage", "Upstream returned invalid token usage")
 	}
 	return result, meta, nil
 }
@@ -169,10 +166,15 @@ func validProbability(raw []byte) bool {
 	return position == 1 && significant[0] == '1' && strings.Trim(significant[1:], "0") == ""
 }
 
+func absentOrNull(raw json.RawMessage) bool {
+	return len(raw) == 0 || isNull(raw)
+}
+
+// A malformed counter invalidates the whole usage sample, never the scores.
 func decodeUsage(raw json.RawMessage) ResponseMetadata {
 	missing := ResponseMetadata{UsageStatus: "missing"}
 	bad := ResponseMetadata{UsageStatus: "invalid"}
-	if len(raw) == 0 || isNull(raw) {
+	if absentOrNull(raw) {
 		return missing
 	}
 	fields, err := object(raw)
@@ -190,7 +192,7 @@ func decodeUsage(raw json.RawMessage) ResponseMetadata {
 		return bad
 	}
 	var details map[string]json.RawMessage
-	if rawDetails, ok := fields["input_tokens_details"]; ok && !isNull(rawDetails) {
+	if rawDetails := fields["input_tokens_details"]; !absentOrNull(rawDetails) {
 		details, err = object(rawDetails)
 		if err != nil {
 			return bad
@@ -202,20 +204,20 @@ func decodeUsage(raw json.RawMessage) ResponseMetadata {
 			return bad
 		}
 	}
-	if fields["input_tokens"] == nil && fields["output_tokens"] == nil &&
-		details["cached_tokens"] == nil && details["cache_write_tokens"] == nil {
+	if absentOrNull(fields["input_tokens"]) && absentOrNull(fields["output_tokens"]) &&
+		absentOrNull(details["cached_tokens"]) && absentOrNull(details["cache_write_tokens"]) {
 		return missing
 	}
 	return meta
 }
 
 func tokenCount(raw json.RawMessage) (int64, error) {
-	if len(raw) == 0 {
+	if absentOrNull(raw) {
 		return 0, nil
 	}
-	var count *int64
-	if err := json.Unmarshal(raw, &count); err != nil || count == nil || *count < 0 {
+	var count int64
+	if err := json.Unmarshal(raw, &count); err != nil || count < 0 {
 		return 0, errJSON
 	}
-	return *count, nil
+	return count, nil
 }

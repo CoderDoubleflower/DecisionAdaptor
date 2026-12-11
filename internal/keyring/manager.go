@@ -131,6 +131,28 @@ func Open(options Options) (*Manager, error) {
 func (m *Manager) Select() (Lease, string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.selectLocked("", true)
+}
+
+// SelectAlternative never replays a request with the same credential, even
+// if it was re-enabled or deleted and re-added while the request was in flight.
+func (m *Manager) SelectAlternative(previous Lease) (Lease, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key, _, ok := m.selectLocked(previous.Secret, true)
+	return key, ok
+}
+
+// Availability reports the pool's current recovery hint without moving the
+// active key or implying that another HTTP attempt was made.
+func (m *Manager) Availability() (retryAfter string, ready bool, keyCount int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, retryAfter, ready = m.selectLocked("", false)
+	return retryAfter, ready, len(m.entries)
+}
+
+func (m *Manager) selectLocked(exclude string, activate bool) (Lease, string, bool) {
 	if m.closed {
 		return Lease{}, "", false
 	}
@@ -143,7 +165,7 @@ func (m *Manager) Select() (Lease, string, bool) {
 	for offset := 0; offset < len(m.entries); offset++ {
 		index := (start + offset) % len(m.entries)
 		key := &m.entries[index]
-		if !key.Enabled || key.authFailed {
+		if !key.Enabled || key.authFailed || key.Secret == exclude {
 			continue
 		}
 		if key.cooldownUntil.After(now) {
@@ -152,7 +174,7 @@ func (m *Manager) Select() (Lease, string, bool) {
 			}
 			continue
 		}
-		if m.activeID != key.ID {
+		if activate && m.activeID != key.ID {
 			m.activeID = key.ID
 			m.changedLocked(now)
 		}
@@ -164,10 +186,15 @@ func (m *Manager) Select() (Lease, string, bool) {
 	return Lease{}, "", false
 }
 
+// IsKeyFailure identifies the only responses that affect key availability.
+func IsKeyFailure(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests
+}
+
 // Observe ignores responses from a deleted key or an earlier administrative
 // revision. A late success never clears a different request's failure state.
 func (m *Manager) Observe(lease Lease, status int, retryAfter string) {
-	if status != http.StatusUnauthorized && status != http.StatusForbidden && status != http.StatusTooManyRequests {
+	if !IsKeyFailure(status) {
 		return
 	}
 	m.mu.Lock()

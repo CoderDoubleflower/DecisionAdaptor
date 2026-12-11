@@ -68,9 +68,18 @@ type KeyView struct {
 	Stats         Stats      `json:"stats"`
 }
 
+// FailedAttempt describes the first leg of a two-key audit. It has no
+// score or usage because the upstream returned an HTTP error.
+type FailedAttempt struct {
+	KeyID      string `json:"key_id"`
+	StatusCode int    `json:"status_code"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
 // Call holds audit metadata only. It intentionally has no text, rule, header,
 // address, or credential fields. Record additionally sanitizes string fields.
 type Call struct {
+	FailoverFrom       *FailedAttempt            `json:"-"` // Per-key accounting only, not persisted.
 	RequestID          string                    `json:"request_id"`
 	UpstreamRequestID  string                    `json:"upstream_request_id,omitempty"`
 	At                 time.Time                 `json:"at"`

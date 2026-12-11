@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from admin_fixture import (ADAPTER_KEY, AUDIT_RULE, AUDIT_TEXT, AUTH_FAILURE_INPUT,
+from admin_fixture import (ADAPTER_KEY, AUDIT_RULE, AUDIT_TEXT, AUTH_FAILURE_INPUT, BAD_INPUT,
                            EMPTY_MARKER_INPUT, Fixture, INVALID_MARKER_INPUT, MODEL, PREFIX,
                            RATE_LIMIT_INPUT, REFUSAL_INPUT, REFUSAL_TEXT, SUB2_BAD_TOKEN, SUB2_EXPIRED_TOKEN,
                            SUB2_FORGED_ROLE_TOKEN, SUB2_INACTIVE_TOKEN, SUB2_RENEWED_TOKEN,
@@ -74,14 +74,14 @@ def check_response_metadata(page, fixture, output):
     fixture.audit(REFUSAL_INPUT, expected=400)
     page.locator("#refresh-button").click()
     expect(page.locator("#metric-requests")).to_have_text("8")
-    expect(page.locator("#metric-request-detail")).to_have_text("成功 4 · 失败 4")
-    expect(page.locator("#metric-tokens")).to_have_text("149")
+    expect(page.locator("#metric-request-detail")).to_have_text("成功 5 · 失败 3")
+    expect(page.locator("#metric-tokens")).to_have_text("191")
     results = page.locator("#result-filter")
     rows = page.locator("#records-body tr")
     results.select_option("failure")
-    expect(rows).to_have_count(4)
-    results.select_option("other-error")
     expect(rows).to_have_count(3)
+    results.select_option("other-error")
+    expect(rows).to_have_count(2)
     malformed = rows.filter(has_text="upstream_invalid_answers")
     expect(malformed.locator('[data-label="Token"]')).to_have_text("—")
     malformed.locator("button").click()
@@ -92,7 +92,7 @@ def check_response_metadata(page, fixture, output):
     check(details["Token 用量"] == "格式无效" and details["输入 Token"] == "—", "Invalid usage looked billable")
     page.locator("#detail-dialog-done").click()
     results.select_option("success")
-    expect(rows).to_have_count(4)
+    expect(rows).to_have_count(5)
     placeholder = rows.filter(has=page.locator('[data-label="Token"]').filter(has_text="—"))
     expect(placeholder).to_have_count(1)
     placeholder.locator("button").click()
@@ -109,7 +109,7 @@ def check_response_metadata(page, fixture, output):
     rows.locator("button").click()
     expect(page.locator("#detail-refusal")).to_be_visible()
     details = detail_values(page)
-    check(details["上游请求 ID"] == "fixture-upstream-8" and details["上游状态"] == "200"
+    check(details["上游请求 ID"] == "fixture-upstream-10" and details["上游状态"] == "200"
           and details["适配器状态"] == "400" and details["错误代码"] == "upstream_refusal",
           "Adapter refusal status and upstream metadata were not distinguished")
     check(details["输入 Token"] == "23" and details["输出 Token"] == "0"
@@ -239,9 +239,7 @@ def exercise(page, context, fixture, output, diagnostics):
     expect(page.locator("#metric-requests")).to_have_text("1")
     page.locator("#auto-refresh-button").click()
     expect(page.locator("#metric-requests")).to_have_text("2")
-    fixture.audit(RATE_LIMIT_INPUT, expected=429)
-    fixture.audit(AUTH_FAILURE_INPUT, expected=502)
-    _, success_headers = fixture.audit()
+    _, success_headers = fixture.exercise_failover()
     request_id = success_headers["X-Request-Id"] if "X-Request-Id" in success_headers else success_headers["X-Request-ID"]
     page.locator("#refresh-button").click()
     expect(page.locator("#metric-requests")).to_have_text("5")
@@ -250,12 +248,19 @@ def exercise(page, context, fixture, output, diagnostics):
     expect(key_row(page, "key_2").locator(".key-state-cell .badge")).to_have_text("认证失败")
     expect(key_row(page, "key_3").locator(".key-state-cell .badge")).to_have_text("可用")
     page.locator("#result-filter").select_option("failure")
-    expect(page.locator("#records-body tr")).to_have_count(2)
+    expect(page.locator("#records-body tr")).to_have_count(1)
+    page.locator("#key-filter").select_option("key_1")
+    expect(page.locator("#records-empty")).to_be_visible()
     page.locator("#key-filter").select_option("key_2")
     expect(page.locator("#records-body tr")).to_have_count(1)
-    expect(page.locator("#records-body")).to_contain_text("502")
+    expect(page.locator("#records-body .badge")).to_have_text("失败 · 400")
+    page.locator("#records-body button").click()
+    details = detail_values(page)
+    check(details["上游状态"] == "422" and details["适配器状态"] == "400",
+          "An upstream input error lost its original status or was mistaken for a refusal")
+    page.locator("#detail-dialog-done").click()
     page.locator("#result-filter").select_option("success")
-    expect(page.locator("#records-empty")).to_be_visible()
+    expect(page.locator("#records-body .badge")).to_have_text("成功 · 200")
     page.locator("#key-filter").select_option("key_3")
     expect(page.locator("#records-body tr")).to_have_count(1)
     page.locator("#records-body button").click()
@@ -263,6 +268,7 @@ def exercise(page, context, fixture, output, diagnostics):
     expect(page.locator("#detail-dialog-done")).to_be_focused()
     details = detail_values(page)
     check(details["请求 ID"] == request_id and details["模型"] == MODEL, "Call details are not real adapter metadata")
+    check(details["上游请求 ID"] == "fixture-upstream-7", "Failover did not record the final upstream attempt")
     check(details["输入 Token"] == "37" and details["输出 Token"] == "5", "Real upstream token usage missing")
     check(details["缓存读取 Token"] == "3" and details["缓存写入 Token"] == "1", "Cached token usage missing")
     check(details["问题数量"] == "1" and details["上游状态"] == "200", "Real question/status metadata missing")
@@ -273,17 +279,18 @@ def exercise(page, context, fixture, output, diagnostics):
     page.locator("#key-filter").select_option("")
     page.locator("#result-filter").select_option("")
     snapshot = fixture.state()
-    check(snapshot["totals"]["requests"] == 5 and snapshot["totals"]["successes"] == 3,
-          "Management polling or CRUD changed audit totals")
+    check(snapshot["totals"]["requests"] == 5 and snapshot["totals"]["successes"] == 4,
+          "Management polling, CRUD or upstream failover changed audit totals")
     check_response_metadata(page, fixture, output)
     snapshot = fixture.state()
     serialized = json.dumps(snapshot)
     for private in [SUB2_TOKEN, SUB2_RENEWED_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, ADDED_KEY, AUDIT_TEXT, AUDIT_RULE,
-                    REFUSAL_TEXT, REFUSAL_INPUT, EMPTY_MARKER_INPUT, INVALID_MARKER_INPUT, "fixture_policy"]:
+                    RATE_LIMIT_INPUT, AUTH_FAILURE_INPUT, BAD_INPUT, REFUSAL_TEXT, REFUSAL_INPUT,
+                    EMPTY_MARKER_INPUT, INVALID_MARKER_INPUT, "fixture_policy"]:
         check(private not in serialized, "A credential or audit text leaked into management metadata")
         check(private not in page.locator("body").text_content(), "A credential or audit text leaked into the UI")
     (output / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-    diagnostics["checks"].append("real automatic/manual refresh and pause, filters, 200/429/401 state, real call details, private metadata")
+    diagnostics["checks"].append("automatic/manual refresh and pause, filters, 429/401 failover, 422 mapped to 400, final attempt details, private metadata")
     diagnostics["checks"].append("real 400 refusal, malformed/empty markers, valid zero, invalid/missing usage, historical 502 replay")
 
     # Each navigation receives a fresh parent handoff: no browser storage is used.

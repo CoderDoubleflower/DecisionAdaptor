@@ -251,7 +251,10 @@ func TestBodyLimits(t *testing.T) {
 			s.ServeHTTP(w, r)
 			want := 200
 			if extra != "" {
-				want = 413
+				want = 400
+				if errorCode(t, w) != "request_too_large" {
+					t.Error("wrong error for oversized audit")
+				}
 			}
 			if w.Code != want {
 				t.Errorf("chunked=%v extra=%q got %d: %s", chunked, extra, w.Code, w.Body.String())
@@ -316,6 +319,9 @@ func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
 		body   string
 		want   int
 	}{
+		{"input", 400, auditText, 400},
+		{"oversized", 413, auditText, 400},
+		{"unprocessable", 422, auditText, 400},
 		{"auth", 401, auditText + openAISecret + adapterSecret, 502},
 		{"permission", 403, auditText, 502},
 		{"limited", 429, auditText, 429},
@@ -323,6 +329,8 @@ func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
 		{"malformed", 200, "invalid " + auditText, 502},
 		{"missing answer", 200, `{"model":"m","answers":[{"type":"predicate","name":"custom","probability":0}]}`, 502},
 		{"refused", 200, `{"model":"m","answers":[{"type":"refusal","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 400},
+		{"null answers refusal", 200, `{"model":"m","refusal":"private","answers":null}`, 400},
+		{"structured refusal", 200, `{"model":"m","answers":[{"type":"refusal","name":"custom","refusal":{"reason":"private"}},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 400},
 		{"missing probability", 200, `{"model":"m","answers":[{"type":"predicate","name":"custom"},{"type":"predicate","name":"illicit/violent","probability":0}]}`, 502},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -336,7 +344,16 @@ func TestUpstreamFailuresNeverBecomeSafeResults(t *testing.T) {
 			if w.Code != tc.want {
 				t.Fatalf("got %d: %s", w.Code, w.Body.String())
 			}
-			_ = errorCode(t, w)
+			code := errorCode(t, w)
+			if tc.want == 400 {
+				wantCode := "upstream_invalid_request"
+				if tc.status == 200 {
+					wantCode = "upstream_refusal"
+				}
+				if code != wantCode || w.Header().Get("Retry-After") != "" || s.manager.Snapshot().Recent[0].UpstreamStatusCode != tc.status {
+					t.Errorf("missing or incorrect request-scoped failure: %s", w.Body)
+				}
+			}
 			if strings.Contains(w.Body.String(), `"answers"`) {
 				t.Error("returned partial audit results")
 			}
@@ -445,10 +462,10 @@ func TestAvailabilitySelectionAndPrivateLogs(t *testing.T) {
 	}{
 		{0, 200, 200, "ready", ""},
 		{0, 200, 200, "ready", ""},
-		{0, 401, 502, "disabled", "upstream_authentication_failed"},
+		{0, 401, 0, "", ""},
 		{1, 200, 200, "ready", ""},
 		{1, 200, 200, "ready", ""},
-		{1, 429, 429, "cooling_down", "upstream_rate_limited"},
+		{1, 429, 0, "", ""},
 		{2, 200, 200, "ready", ""},
 		{2, 403, 502, "cooling_down", "upstream_authentication_failed"},
 	}
@@ -480,7 +497,11 @@ func TestAvailabilitySelectionAndPrivateLogs(t *testing.T) {
 		cfg.OpenAIAPIKeys = keys
 	})
 	body := requestBody(t)
+	// A zero response status is an intermediate failure, never sent to Sub2API.
 	for index, step := range steps {
+		if step.responseStatus == 0 {
+			continue
+		}
 		logs.Reset()
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, auditRequest(body, adapterSecret))
@@ -490,10 +511,14 @@ func TestAvailabilitySelectionAndPrivateLogs(t *testing.T) {
 		if step.code != "" && errorCode(t, w) != step.code {
 			t.Errorf("request %d: unexpected failure code", index+1)
 		}
-		if step.upstreamStatus == 429 && w.Header().Get("Retry-After") != "60" {
-			t.Error("lost upstream Retry-After")
+		if w.Header().Get("Retry-After") != "" {
+			t.Error("leaked intermediate Retry-After")
 		}
 		var event struct {
+			First *struct {
+				KeyID  string `json:"key_id"`
+				Status int    `json:"status_code"`
+			} `json:"failover_from"`
 			KeyID     string `json:"upstream_key_id"`
 			KeyState  string `json:"upstream_key_state"`
 			RequestID string `json:"upstream_request_id"`
@@ -501,7 +526,16 @@ func TestAvailabilitySelectionAndPrivateLogs(t *testing.T) {
 		if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 			t.Fatal("invalid audit log JSON")
 		}
-		wantID := []string{"key_1", "key_2", "key_3"}[step.keyIndex]
+		ids := []string{"key_1", "key_2", "key_3"}
+		wantID := ids[step.keyIndex]
+		if index > 0 && steps[index-1].responseStatus == 0 {
+			prev := steps[index-1]
+			if event.First == nil || event.First.KeyID != ids[prev.keyIndex] || event.First.Status != prev.upstreamStatus {
+				t.Error("missing intermediate key failure in audit log")
+			}
+		} else if event.First != nil {
+			t.Error("unexpected failover logged")
+		}
 		if event.KeyID != wantID || event.KeyState != step.state || event.RequestID != "" {
 			t.Errorf("request %d: incorrect key metadata or unsanitized remote ID", index+1)
 		}
@@ -509,6 +543,20 @@ func TestAvailabilitySelectionAndPrivateLogs(t *testing.T) {
 			if strings.Contains(logs.String(), private) || strings.Contains(w.Body.String(), private) {
 				t.Error("credential or private audit data leaked")
 			}
+		}
+	}
+	snap := s.manager.Snapshot()
+	var hourlyRequests int64
+	for _, bucket := range snap.Buckets {
+		hourlyRequests += bucket.Requests
+	}
+	if snap.Totals.Requests != 6 || snap.Totals.Successes != 5 || snap.Totals.InputTokens != 5*42 ||
+		len(snap.Recent) != 6 || hourlyRequests != 6 {
+		t.Fatalf("counted attempts as audits: %+v", snap.Totals)
+	}
+	for i, want := range []int64{3, 3, 2} {
+		if stats := snap.Keys[i].Stats; stats.Requests != want || stats.Failures != 1 {
+			t.Errorf("incorrect per-key attempt stats: %+v", stats)
 		}
 	}
 	logs.Reset()
@@ -546,7 +594,7 @@ func TestAllCredentialsDisabledReturnsNoRetryHint(t *testing.T) {
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, auditRequest(body, adapterSecret))
 		want := http.StatusBadGateway
-		if attempt >= 2 {
+		if attempt >= 1 {
 			want = http.StatusServiceUnavailable
 		}
 		if w.Code != want || w.Header().Get("Retry-After") != "" {
@@ -555,5 +603,30 @@ func TestAllCredentialsDisabledReturnsNoRetryHint(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("disabled credentials reused: calls=%d", calls.Load())
+	}
+}
+
+func TestInvalidUsageNeverDiscardsScoresOrAddsPartialCounts(t *testing.T) {
+	s, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Replace(validResponse, `"cache_write_tokens":4`, `"cache_write_tokens":-1`, 1))
+	}, nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, auditRequest(requestBody(t), adapterSecret))
+	var response struct {
+		Answers map[string]struct{ Noul *float64 }
+		Usage   map[string]int64
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	score := response.Answers["custom"].Noul
+	if w.Code != 200 || len(response.Answers) != 2 || score == nil || *score != 1 ||
+		response.Usage["input_tokens"] != 0 || response.Usage["output_tokens"] != 0 {
+		t.Fatalf("valid scores lost or invalid counts exposed: %s", w.Body)
+	}
+	snap := s.manager.Snapshot()
+	if snap.Totals.Successes != 1 || snap.Totals.InputTokens != 0 || snap.Totals.OutputTokens != 0 ||
+		snap.Keys[0].Stats.InputTokens != 0 || snap.Recent[0].UsageStatus != "invalid" || snap.Recent[0].CachedTokens != 0 {
+		t.Fatalf("corrupt usage counted or misreported: %+v", snap.Recent)
 	}
 }

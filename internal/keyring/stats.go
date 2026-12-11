@@ -19,8 +19,19 @@ func (m *Manager) Record(call Call) {
 	now := m.now().UTC()
 	call = m.sanitizeCallLocked(call, now)
 	addCall(&m.totals, call)
-	if index := m.indexLocked(call.KeyID); index >= 0 {
-		addCall(&m.entries[index].Stats, call)
+	// One logical audit in totals, buckets and recent calls. Count each
+	// attempted credential once, including a failure hidden by failover.
+	final := call
+	if first := call.FailoverFrom; first != nil {
+		elapsed := min(max(first.DurationMS, 0), call.DurationMS)
+		if index := m.indexLocked(first.KeyID); index >= 0 {
+			addCall(&m.entries[index].Stats, Call{At: call.At, StatusCode: first.StatusCode, DurationMS: elapsed})
+		}
+		final.DurationMS -= elapsed
+		call.FailoverFrom = nil
+	}
+	if index := m.indexLocked(final.KeyID); index >= 0 {
+		addCall(&m.entries[index].Stats, final)
 	}
 	if !call.At.Before(now.Add(-RetentionDays * 24 * time.Hour)) {
 		m.recent = append(m.recent, call)

@@ -95,7 +95,8 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 		if event.authenticated {
 			meta := event.upstream
 			s.manager.Record(keyring.Call{RequestID: event.requestID, At: start.UTC(), KeyID: meta.KeyID,
-				Model: s.cfg.OpenAIModel, StatusCode: event.status, UpstreamStatusCode: meta.StatusCode,
+				FailoverFrom: meta.FailoverFrom,
+				Model:        s.cfg.OpenAIModel, StatusCode: event.status, UpstreamStatusCode: meta.StatusCode,
 				UpstreamRequestID: meta.RequestID, DurationMS: duration.Milliseconds(), UpstreamDurationMS: meta.Duration.Milliseconds(),
 				InputTokens: meta.InputTokens, OutputTokens: meta.OutputTokens, UsageStatus: meta.UsageStatus,
 				CachedTokens: meta.CachedTokens, CacheWriteTokens: meta.CacheWriteTokens,
@@ -133,8 +134,12 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusServiceUnavailable, "server_error", "concurrency_limit", "The adapter is at its concurrent request limit")
 		return
 	}
+	// Sub2API freezes the shared audit credential on HTTP 413.
+	tooLarge := func() {
+		fail(http.StatusBadRequest, "request_error", "request_too_large", "Request body exceeded the size limit")
+	}
 	if r.ContentLength > s.cfg.MaxRequestBytes {
-		fail(http.StatusRequestEntityTooLarge, "request_error", "request_too_large", "Request body exceeded the size limit")
+		tooLarge()
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxRequestBytes)
@@ -143,7 +148,7 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var sizeError *http.MaxBytesError
 		if errors.As(err, &sizeError) {
-			fail(http.StatusRequestEntityTooLarge, "request_error", "request_too_large", "Request body exceeded the size limit")
+			tooLarge()
 		} else {
 			fail(http.StatusBadRequest, "request_error", "request_read_failed", "Could not read the request body")
 		}
@@ -197,6 +202,7 @@ func (s *Server) logAudit(r *http.Request, e auditEvent, duration time.Duration)
 	s.logger.LogAttrs(r.Context(), level, "audit_request",
 		slog.String("request_id", e.requestID), slog.String("upstream_request_id", e.upstream.RequestID),
 		slog.String("upstream_key_id", e.upstream.KeyID), slog.String("upstream_key_state", e.upstream.KeyState),
+		slog.Any("failover_from", e.upstream.FailoverFrom),
 		slog.Int("status_code", e.status), slog.Int("upstream_status_code", e.upstream.StatusCode),
 		slog.String("model", s.cfg.OpenAIModel), slog.Int64("duration_ms", duration.Milliseconds()),
 		slog.Int64("upstream_duration_ms", e.upstream.Duration.Milliseconds()),

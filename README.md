@@ -3,7 +3,7 @@
 DecisionAdaptor 将 Sub2API 的 TypeSafe 内容审计请求转换为 OpenAI Decisions 请求，再把评分返回给 Sub2API。无需修改 Sub2API。
 
 - 仅支持文本审计。规则、阈值和拦截策略由 Sub2API 管理。
-- 支持多个 OpenAI Key。当前 Key 不可用时，后续请求自动切换到下一个可用 Key。
+- 支持多个 OpenAI Key。上游返回 401、403 或 429 时，若有其他可用 Key，当前审计会自动换 Key 再试一次。
 - 可在 Sub2API 管理页查看调用记录和 Token 用量，添加、启停或删除 Key。
 
 ## 部署
