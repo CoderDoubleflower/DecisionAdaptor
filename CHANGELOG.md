@@ -1,5 +1,13 @@
 # 更新记录
 
+## 未发布
+
+- 上游返回 401、403 或 429 时，同一次审计最多换一把可用 Key，两次尝试共用 `TIMEOUT_MS`。若已达上限且池内仍有可用 Key，返回 400 `upstream_failover_exhausted`，避免冻结 Sub2API 的共享入口。全池不可用时的状态码见[切换规则](docs/protocol-verification.md#v04-上游-key-可用性切换与持久化)。
+- 调用总量、趋势和最近记录按审计请求计数。各 Key 的成功和失败按实际尝试计数。发生切换时，可在日志的 `failover_from` 查看前一把 Key 的编号、上游状态和耗时。
+- 上游 400、413、422 和本地审计请求体超限统一返回 400。整单明确拒答支持 `answers: null`，题级 `type: "refusal"` 支持对象形式的拒答详情。拒答仍算审计失败，不返回部分评分。
+- 管理员会话绑定预检对齐 Sub2API 的 512 字节 User-Agent 处理规则。`/api/v1/auth/me` 响应体上限放宽到 256 KiB，兼容内联头像。
+- 用量字段的 `null` 按缺失处理。非法计数会将本次用量标为 `invalid` 并清零，完整有效的评分仍然返回。无需修改配置或迁移数据。
+
 ## 0.4.2 — 2026-12-10
 
 - 正式版的 `.env.example`、下载文件 `env.example` 和 Compose 默认镜像统一使用 `ghcr.io/coderdoubleflower/decisionadaptor:latest`。已有部署只需修改一次 `ADAPTER_IMAGE`，之后在部署目录运行 `docker compose up -d --pull always --no-build decisions-adapter` 即可更新。

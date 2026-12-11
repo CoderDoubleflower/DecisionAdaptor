@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/bridge"
 	"github.com/CoderDoubleflower/DecisionAdaptor/internal/config"
@@ -19,7 +20,8 @@ import (
 
 const (
 	maxSub2TokenBytes        = 8192
-	maxSub2AuthResponseBytes = 64 << 10
+	maxSub2AuthResponseBytes = 256 << 10 // /auth/me can include a base64-encoded inline avatar.
+	maxSub2UserAgentBytes    = 512
 )
 
 // managementAuthError contains fixed public messages. A token, an upstream
@@ -194,9 +196,23 @@ func sub2BindingMismatch(token, clientIP, userAgent string) bool {
 	if json.Unmarshal(payload, &claims) != nil || claims == nil || json.Unmarshal(claims["bnd"], &binding) != nil || binding == "" {
 		return false
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(clientIP) + "\n" + strings.TrimSpace(userAgent)))
+	sum := sha256.Sum256([]byte(strings.TrimSpace(clientIP) + "\n" + sub2BindingUserAgent(userAgent)))
 	expected := hex.EncodeToString(sum[:16])
 	return subtle.ConstantTimeCompare([]byte(binding), []byte(expected)) != 1
+}
+
+// Mirror Sub2API's SessionBindingContext normalization and SessionBinding.Hash
+// for the local comparison only. Truncation can expose trailing whitespace.
+func sub2BindingUserAgent(value string) string {
+	value = strings.TrimSpace(strings.ToValidUTF8(value, ""))
+	if len(value) <= maxSub2UserAgentBytes {
+		return value
+	}
+	end := maxSub2UserAgentBytes
+	for !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return strings.TrimSpace(value[:end])
 }
 
 // These are Sub2API's selection ranges, not a general Internet-routability test.

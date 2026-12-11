@@ -227,7 +227,7 @@ func TestLateAuthenticationFailureCannotUndoManualReenable(t *testing.T) {
 		_, _ = io.WriteString(w, successfulDecision)
 	}))
 	defer srv.Close()
-	manager := openTestManager(t, "secret-a", "secret-b")
+	manager := openTestManager(t, "secret-a")
 	cfg := testConfig(srv.URL)
 	cfg.Timeout = 5 * time.Second
 	client := NewWithManager(cfg, manager)
@@ -254,7 +254,7 @@ func TestLateAuthenticationFailureCannotUndoManualReenable(t *testing.T) {
 	close(release)
 	select {
 	case finished := <-done:
-		if finished.err == nil || finished.err.StatusCode != 502 || finished.meta.KeyState != "ready" || manager.State("key_1") != "ready" {
+		if finished.err == nil || finished.err.Code != "upstream_failover_exhausted" || finished.err.StatusCode != 400 || finished.meta.FailoverFrom != nil || finished.meta.KeyState != "ready" || manager.State("key_1") != "ready" {
 			t.Fatalf("old authentication failure undid manual re-enable: %v %+v", finished.err, finished.meta)
 		}
 	case <-time.After(2 * time.Second):

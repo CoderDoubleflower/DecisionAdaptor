@@ -87,6 +87,15 @@ func TestExplicitRefusalTypeOverridesEmptyMarkers(t *testing.T) {
 	}
 }
 
+func TestExplicitRefusalWithStructuredDetails(t *testing.T) {
+	body := `{"model":"m","answers":[{"name":"a","type":"predicate","probability":0.5},{"name":"b/slash","type":"refusal","refusal":{"reason":"secret"}}]}`
+	meta := assertDecisionFailure(t, body, sampleQuestions(), "upstream_refusal")
+	want := AnswerDiagnostic{Category: "custom", Source: "type", FieldType: "object", Refused: true}
+	if meta.AnsweredCount != 1 || meta.RefusalCount != 1 || len(meta.Diagnostics) != 1 || meta.Diagnostics[0] != want {
+		t.Fatalf("unexpected structured refusal diagnostics: %#v", meta)
+	}
+}
+
 func TestMalformedAnswersTakePrecedenceOverRefusals(t *testing.T) {
 	prefix := `{"model":"m","answers":[{"name":"a","type":"refusal"},`
 	for _, test := range []struct{ answer, code string }{
@@ -97,6 +106,8 @@ func TestMalformedAnswersTakePrecedenceOverRefusals(t *testing.T) {
 		{`{"name":"b/slash","type":"predicate","probability":null,"refusal":false}`, "upstream_invalid_probability"},
 		{`{"name":"b/slash","type":"predicate","probability":1.1,"refusal":true}`, "upstream_invalid_probability"},
 		{`{"name":"b/slash","type":"refusal","probability":"0.5"}`, "upstream_invalid_probability"},
+		{`{"name":"b/slash","type":"refusal","refusal":{"reason":"secret"},"probability":2}`, "upstream_invalid_probability"},
+		{`{"name":"b/slash","type":"refusal","refusal":["secret"]}`, "upstream_invalid_answers"},
 	} {
 		meta := assertDecisionFailure(t, prefix+test.answer+`],"usage":{"input_tokens":80}}`, sampleQuestions(), test.code)
 		if meta.InputTokens != 80 || meta.UsageStatus != "reported" || meta.RefusalCount < 1 {
@@ -115,6 +126,8 @@ func TestMalformedAnswersTakePrecedenceOverRefusals(t *testing.T) {
 func TestResponseLevelRefusalAndErrors(t *testing.T) {
 	for _, body := range []string{
 		`{"model":"m","refusal":"secret-reason"}`,
+		`{"model":"m","refusal":"secret-reason","answers":null}`,
+		`{"model":"m","refusal":true,"answers":null}`,
 		`{"model":"m","refusal":true,"answers":[]}`,
 		`{"model":"m","refusal":"secret-reason","answers":[{"name":"a","type":"predicate","probability":1}]}`,
 	} {
@@ -131,7 +144,8 @@ func TestResponseLevelRefusalAndErrors(t *testing.T) {
 		assertDecisionFailure(t, body, sampleQuestions(), "upstream_invalid_response")
 	}
 	for _, body := range []string{
-		`{"model":"m","refusal":true,"answers":null}`,
+		`{"model":"m","refusal":false,"answers":null}`,
+		`{"model":"m","refusal":true,"answers":{}}`,
 		`{"model":"m","refusal":true,"answers":[{"name":"a","type":"refusal"}]}`,
 		`{"model":"m","refusal":false}`,
 	} {
@@ -143,7 +157,7 @@ func TestInvalidUsageIsDiscardedWithoutHidingRefusal(t *testing.T) {
 	body := `{"model":"m","answers":[{"name":"a","type":"refusal","probability":null}],"usage":`
 	for _, raw := range []string{
 		`{"input_tokens":123,"output_tokens":-1}`,
-		`{"input_tokens":123,"output_tokens":2,"input_tokens_details":{"cached_tokens":55,"cache_write_tokens":null}}`,
+		`{"input_tokens":123,"output_tokens":2,"input_tokens_details":{"cached_tokens":55,"cache_write_tokens":-1}}`,
 		`{"input_tokens":123,"total_tokens":"secret"}`,
 	} {
 		meta := assertDecisionFailure(t, body+raw+"}", sampleQuestions()[:1], "upstream_refusal")

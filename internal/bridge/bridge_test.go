@@ -239,12 +239,38 @@ func TestResponseRejectsIncompleteOrAmbiguousAnswers(t *testing.T) {
 	}
 }
 
-func TestResponseInvalidUsage(t *testing.T) {
-	for _, usage := range []string{`[]`, `{"input_tokens":-1}`, `{"input_tokens":"10"}`, `{"output_tokens":null}`, `{"input_tokens":1.5}`, `{"input_tokens":9223372036854775808}`, `{"input_tokens_details":{"cached_tokens":-1}}`, `{"input_tokens_details":[]}`} {
-		body := []byte(`{"model":"m","answers":[{"name":"a","type":"predicate","probability":0}],"usage":` + usage + `}`)
-		if got, meta, err := DecodeResponse(body, sampleQuestions()[:1]); got != nil || err == nil ||
-			meta.UsageStatus != "invalid" || meta.Usage != (Usage{}) || meta.UsageDetails != (UsageDetails{}) {
-			t.Fatalf("invalid usage accepted: %s, %#v, %v", usage, meta, err)
+func TestResponseInvalidUsagePreservesScores(t *testing.T) {
+	for _, usage := range []string{
+		`[]`, `{"input_tokens":-1}`, `{"input_tokens":"10"}`, `{"input_tokens":1.5}`,
+		`{"input_tokens":9223372036854775808}`, `{"output_tokens":4,"total_tokens":false}`,
+		`{"input_tokens":7,"input_tokens_details":{"cached_tokens":-1}}`, `{"input_tokens_details":[]}`,
+	} {
+		body := []byte(`{"model":"m","answers":[{"name":"a","type":"predicate","probability":0.75}],"usage":` + usage + `}`)
+		got, meta, err := DecodeResponse(body, sampleQuestions()[:1])
+		if err != nil || got == nil || got.Answers["a"].Noul != "0.75" || meta.AnsweredCount != 1 ||
+			meta.UsageStatus != "invalid" || got.Usage != (Usage{}) || meta.Usage != (Usage{}) || meta.UsageDetails != (UsageDetails{}) {
+			t.Fatalf("invalid usage changed scores or leaked partial counts: %s, %#v, %#v, %v", usage, got, meta, err)
+		}
+	}
+}
+
+func TestResponseNullCountersAreMissing(t *testing.T) {
+	for _, test := range []struct {
+		raw     string
+		status  string
+		usage   Usage
+		details UsageDetails
+	}{
+		{`{"input_tokens":null,"output_tokens":null,"input_tokens_details":{"cached_tokens":null,"cache_write_tokens":null}}`, "missing", Usage{}, UsageDetails{}},
+		{`{"input_tokens":0,"output_tokens":null,"input_tokens_details":null}`, "reported", Usage{}, UsageDetails{}},
+		{`{"input_tokens":10,"output_tokens":null,"total_tokens":null,"input_tokens_details":{"cached_tokens":7,"cache_write_tokens":null}}`, "reported", Usage{InputTokens: 10}, UsageDetails{CachedTokens: 7}},
+		{`{"input_tokens":null,"input_tokens_details":{"cached_tokens":null,"cache_write_tokens":2}}`, "reported", Usage{}, UsageDetails{CacheWriteTokens: 2}},
+	} {
+		body := []byte(`{"model":"m","answers":[{"name":"a","type":"predicate","probability":1}],"usage":` + test.raw + `}`)
+		got, meta, err := DecodeResponse(body, sampleQuestions()[:1])
+		if err != nil || got == nil || got.Answers["a"].Noul != "1" || meta.UsageStatus != test.status ||
+			got.Usage != test.usage || meta.Usage != test.usage || meta.UsageDetails != test.details {
+			t.Fatalf("null counter mishandled: %s, %#v, %#v, %v", test.raw, got, meta, err)
 		}
 	}
 }

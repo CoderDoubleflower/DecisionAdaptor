@@ -94,8 +94,8 @@ func TestDecideHTTPProtocolAndCompleteMapping(t *testing.T) {
 	}
 }
 
-func TestUpstreamHTTPErrorsAreSanitizedAndNotRetried(t *testing.T) {
-	for _, status := range []int{400, 401, 403, 429, 500, 503} {
+func TestSingleKeyHTTPErrorsAreSanitizedAndNotRetried(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 413, 422, 429, 500, 503} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +113,10 @@ func TestUpstreamHTTPErrorsAreSanitizedAndNotRetried(t *testing.T) {
 			}
 			wantStatus := http.StatusBadGateway
 			wantCode := "upstream_http_error"
-			if status == 429 {
+			if status == 400 || status == 413 || status == 422 {
+				wantStatus = http.StatusBadRequest
+				wantCode = "upstream_invalid_request"
+			} else if status == 429 {
 				wantStatus = http.StatusTooManyRequests
 				wantCode = "upstream_rate_limited"
 			} else if status == 401 || status == 403 {

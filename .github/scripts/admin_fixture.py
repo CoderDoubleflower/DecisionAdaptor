@@ -38,6 +38,7 @@ MODEL = "gpt-5.4-nano"
 PREFIX = "/decision-adaptor"
 RATE_LIMIT_INPUT = "__fixture_429__"
 AUTH_FAILURE_INPUT = "__fixture_401__"
+BAD_INPUT = "__fixture_422__"
 REFUSAL_INPUT = "__fixture_refusal__"
 EMPTY_MARKER_INPUT = "__fixture_empty_marker__"
 INVALID_MARKER_INPUT = "__fixture_invalid_marker__"
@@ -288,7 +289,13 @@ class Fixture:
                     self.respond(401, {"error": "fixture accepts only fake upstream credentials"})
                     return
                 text = payload.get("input")
-                status = 429 if text == RATE_LIMIT_INPUT else 401 if text == AUTH_FAILURE_INPUT else 200
+                status = 200
+                if text == RATE_LIMIT_INPUT and credential == UPSTREAM_KEYS[0]:
+                    status = 429
+                elif text == AUTH_FAILURE_INPUT and credential == UPSTREAM_KEYS[1]:
+                    status = 401
+                elif text == BAD_INPUT:
+                    status = 422
                 with fixture.lock:
                     fixture.calls.append({"status": status, "model": payload.get("model")})
                     request_id = "fixture-upstream-" + str(len(fixture.calls))
@@ -405,12 +412,15 @@ class Fixture:
     def state(self):
         return request_json(self.base_url, PREFIX + "/admin/api/state", token=SUB2_TOKEN)[0]
 
+    def exercise_failover(self):
+        self.audit(RATE_LIMIT_INPUT)  # key_1 -> key_2
+        self.audit(BAD_INPUT, expected=400)  # Keep key_2 usable.
+        return self.audit(AUTH_FAILURE_INPUT)  # key_2 -> key_3
+
     def seed_demo(self):
         self.audit()
         self.audit()
-        self.audit(RATE_LIMIT_INPUT, expected=429)
-        self.audit(AUTH_FAILURE_INPUT, expected=502)
-        self.audit()
+        self.exercise_failover()
 
     def close(self):
         if self.process is not None and self.process.poll() is None:
@@ -456,26 +466,37 @@ def self_test(fixture):
     fixture.seed_demo()
     snapshot = fixture.state()
     assert snapshot["totals"]["requests"] == 5
-    assert snapshot["totals"]["successes"] == 3
-    assert snapshot["totals"]["failures"] == 2
+    assert snapshot["totals"]["successes"] == 4
+    assert snapshot["totals"]["failures"] == 1
     assert [key["status"] for key in snapshot["keys"]] == ["cooling_down", "auth_failed", "ready"]
-    assert snapshot["totals"]["input_tokens"] == 111
-    assert len(fixture.calls) == 5
+    assert snapshot["totals"]["input_tokens"] == 148
+    assert [call["status"] for call in fixture.calls] == [200, 200, 429, 200, 422, 401, 200]
+    # Seven upstream attempts produce five audit records, each attributed to its final key.
+    assert [(key["stats"]["successes"], key["stats"]["failures"]) for key in snapshot["keys"]] == [
+        (2, 1), (1, 2), (1, 0)]
+    assert [(call["key_id"], call["upstream_request_id"], call["status_code"], call["upstream_status_code"])
+            for call in snapshot["recent"]] == [
+        ("key_3", "fixture-upstream-7", 200, 200),
+        ("key_2", "fixture-upstream-5", 400, 422),
+        ("key_2", "fixture-upstream-4", 200, 200),
+        ("key_1", "fixture-upstream-2", 200, 200),
+        ("key_1", "fixture-upstream-1", 200, 200)]
     fixture.audit(EMPTY_MARKER_INPUT)
     fixture.audit(INVALID_MARKER_INPUT, expected=502)
     fixture.audit(REFUSAL_INPUT, expected=400)
     snapshot = fixture.state()
     refusal, malformed, placeholder = snapshot["recent"][:3]
     assert refusal["error_code"] == "upstream_refusal" and refusal["upstream_status_code"] == 200
-    assert refusal["upstream_request_id"] == "fixture-upstream-8" and refusal["refusal_count"] == 1
+    assert refusal["upstream_request_id"] == "fixture-upstream-10" and refusal["refusal_count"] == 1
     assert refusal["usage_status"] == "reported" and refusal["input_tokens"] == 23 and refusal["output_tokens"] == 0
     assert refusal["diagnostics"][0]["category"] == "custom" and refusal["diagnostics"][0]["refused"]
     assert malformed["usage_status"] == "invalid" and malformed["diagnostics"][0]["field_type"] == "object"
     assert placeholder["usage_status"] == "missing" and not placeholder["diagnostics"][0]["refused"]
-    assert snapshot["totals"]["requests"] == 8 and snapshot["totals"]["failures"] == 4
-    assert snapshot["totals"]["input_tokens"] == 134
+    assert snapshot["totals"]["requests"] == 8 and snapshot["totals"]["failures"] == 3
+    assert snapshot["totals"]["input_tokens"] == 171
     serialized = json.dumps(snapshot)
     for private in [SUB2_TOKEN, ADAPTER_KEY, *UPSTREAM_KEYS, AUDIT_TEXT, AUDIT_RULE, "fixture_policy",
+                    RATE_LIMIT_INPUT, AUTH_FAILURE_INPUT, BAD_INPUT,
                     REFUSAL_TEXT, REFUSAL_INPUT, EMPTY_MARKER_INPUT, INVALID_MARKER_INPUT]:
         assert private not in serialized
     print("Fixture self-test passed: online Sub2API verification, admin/user/expired/bad sessions, "

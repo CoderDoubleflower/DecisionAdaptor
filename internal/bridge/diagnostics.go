@@ -62,8 +62,9 @@ func inspectRefusal(category string, byType bool, raw json.RawMessage, hasProbab
 		d.FieldType, d.FieldEmpty = "boolean", field[0] == 'f'
 		d.Refused = byType || !d.FieldEmpty
 	case '{':
+		// Structured details are unambiguous only with an explicit refusal type.
 		d.FieldType = "object"
-		return d, false
+		return d, byType
 	case '[':
 		d.FieldType = "array"
 		return d, false
